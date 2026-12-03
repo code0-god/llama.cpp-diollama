@@ -359,5 +359,7 @@ set(DIOLLAMA_GROUP_GGML_GEMMINI_WS_DEBUG "Debug and profiling")
 set(DIOLLAMA_GROUP_GGML_GEMMINI_WS_LOOP_CYCLE "Debug and profiling")
 set(DIOLLAMA_GROUP_GGML_GEMMINI_DISABLE_WS_REUSE "Debug and profiling")
 
+option(GGML_GEMMINI_DIO_STRUCTURE "SDK structure names" ON)
+mark_as_advanced(GGML_GEMMINI_DIO_STRUCTURE)
 option(GGML_GEMMINI_DIO "DioLlama SDK instrumentation" OFF)
 set(DIOLLAMA_SDK_INCLUDE "" CACHE PATH "DioLlama SDK include directory")

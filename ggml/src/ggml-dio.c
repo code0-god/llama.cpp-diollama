@@ -127,15 +127,137 @@ static int layer_from_name(const char * name) {
     }
     return layer;
 }
-void ggml_dio_enter(const struct ggml_tensor * node) {
-    int layer = layer_from_name(node->name);
-    if (layer >= 0 && layer != last_layer) {
-        dio_layer((uint32_t)layer);
-        last_layer = layer;
+static const char part_attn[] = DIO_PART_NAME("attn");
+static const char part_ffn[] = DIO_PART_NAME("ffn");
+static const char part_output[] = DIO_PART_NAME("output");
+static const char part_embed[] = DIO_PART_NAME("embed");
+static _Thread_local const char * ggml_dio_part;
+static _Thread_local const char * ggml_dio_label;
+void ggml_dio_close(void) {
+    if (ggml_dio_part) {
+        dio_span_end(ggml_dio_part);
+        ggml_dio_part = NULL;
     }
 }
+
+void ggml_dio_enter(const struct ggml_tensor * node) {
+    const int layer = layer_from_name(node->name);
+    const bool new_layer = layer >= 0 && layer != last_layer;
+    if (new_layer) {
+        ggml_dio_close();
+        dio_layer((uint32_t) layer);
+        last_layer = layer;
+    }
+
+#ifdef GGML_DIO_STRUCTURE
+    const char * name = node->name;
+    // Names from llama's graph callback; unnamed helper nodes inherit the open part.
+    const char * part = NULL;
+    switch (name[0]) {
+        case 'f': if (!memcmp(name, "ffn_", 4)) { part = part_ffn; } break;
+        case 'a': if (!memcmp(name, "attn_", 5)) { part = part_attn; } break;
+        case 'K':
+        case 'Q':
+        case 'V': if (!memcmp(name + 1, "cur", 3)) { part = part_attn; } break;
+        case 'n': if (new_layer && !memcmp(name, "norm-", 5)) { part = part_attn; } break;
+        case 'e': if (!strcmp(name, "embd")) { part = part_embed; } break;
+        case 'i': if (!strcmp(name, "inp_embd")) { part = part_embed; } break;
+        case 'o': if (!strcmp(name, "output_norm")) { part = part_output; } break;
+        case 'r': if (!strcmp(name, "result_norm") || !strcmp(name, "result_output")) { part = part_output; } break;
+    }
+    if (part && part != ggml_dio_part) {
+        ggml_dio_close();
+        ggml_dio_part = part;
+        dio_span_begin(part);
+    }
+#endif
+}
 void ggml_dio_reset(void) { last_layer = -1; }
-void ggml_dio_close(void) {}
+#ifdef GGML_DIO_STRUCTURE
+static const char * ggml_dio_node_label(const struct ggml_tensor * node) {
+    switch (node->op) {
+        case GGML_OP_ROPE:     return DIO_NODE_NAME("rope");
+        case GGML_OP_SOFT_MAX: return DIO_NODE_NAME("softmax");
+        default: break;
+    }
+
+    if (node->op == GGML_OP_MUL_MAT && node->src[0]) {
+        // The final FFN/attention callbacks can overwrite the matmul name.
+        const char * weight = node->src[0]->name;
+        if (!strncmp(weight, "blk.", 4)) {
+            const char * field = strchr(weight + 4, '.');
+            if (field) {
+                // Projection tensors share a long suffix. Select the candidate before comparing it.
+#define GGML_DIO_WEIGHT(key, label) \
+    if (!strcmp(field, key)) { return DIO_NODE_NAME(label); }
+                if (field[1] == 'a') {
+                    if (strncmp(field, ".attn_", 6) == 0) {
+                        switch (field[6]) {
+                            case 'q': GGML_DIO_WEIGHT(".attn_q.weight", "q_proj"); break;
+                            case 'k': GGML_DIO_WEIGHT(".attn_k.weight", "k_proj"); break;
+                            case 'v': GGML_DIO_WEIGHT(".attn_v.weight", "v_proj"); break;
+                            case 'o': GGML_DIO_WEIGHT(".attn_output.weight", "attn_out"); break;
+                        }
+                    }
+                } else if (!strncmp(field, ".ffn_", 5)) {
+                    switch (field[5]) {
+                        case 'g': GGML_DIO_WEIGHT(".ffn_gate.weight", "ffn_gate"); break;
+                        case 'u': GGML_DIO_WEIGHT(".ffn_up.weight", "ffn_up"); break;
+                        case 'd': GGML_DIO_WEIGHT(".ffn_down.weight", "ffn_down"); break;
+                    }
+                }
+#undef GGML_DIO_WEIGHT
+            }
+        }
+    }
+    // All comparisons below start at the fixed-size tensor name, not at an interior pointer.
+    const char * name = node->name;
+#define GGML_DIO_ROLE(key, label) \
+    if ((name[sizeof(key) - 1] == '\0' || name[sizeof(key) - 1] == '-') && \
+            !memcmp(name, key, sizeof(key) - 1)) { \
+        return DIO_NODE_NAME(label); \
+    }
+    switch (name[0]) {
+        case 'Q': GGML_DIO_ROLE("Qcur", "q_proj"); break;
+        case 'K': GGML_DIO_ROLE("Kcur", "k_proj"); break;
+        case 'V': GGML_DIO_ROLE("Vcur", "v_proj"); break;
+        case 'a':
+            GGML_DIO_ROLE("attn_out", "attn_out");
+            GGML_DIO_ROLE("attn_norm", "attn_norm");
+            break;
+        case 'f':
+            GGML_DIO_ROLE("ffn_norm", "ffn_norm");
+            GGML_DIO_ROLE("ffn_gate", "ffn_gate");
+            GGML_DIO_ROLE("ffn_up", "ffn_up");
+            GGML_DIO_ROLE("ffn_down", "ffn_down");
+            GGML_DIO_ROLE("ffn_act", "ffn_act");
+            GGML_DIO_ROLE("ffn_silu", "ffn_act");
+            GGML_DIO_ROLE("ffn_swiglu", "ffn_act");
+            GGML_DIO_ROLE("ffn_gelu", "ffn_act");
+            GGML_DIO_ROLE("ffn_relu", "ffn_act");
+            GGML_DIO_ROLE("ffn_gate_par", "ffn_act");
+            GGML_DIO_ROLE("ffn_inp", "residual");
+            break;
+        case 'e': GGML_DIO_ROLE("embd", "embed"); break;
+        case 'i': GGML_DIO_ROLE("inp_embd", "embed"); break;
+        case 'k':
+            GGML_DIO_ROLE("kq", "kq");
+            GGML_DIO_ROLE("kqv", "kqv");
+            GGML_DIO_ROLE("kqv_out", "kqv");
+            break;
+        case 'l': GGML_DIO_ROLE("l_out", "residual"); break;
+        case 'o': GGML_DIO_ROLE("output_norm", "out_norm"); break;
+        case 'r':
+            GGML_DIO_ROLE("result_norm", "out_norm");
+            GGML_DIO_ROLE("result_output", "lm_head");
+            break;
+    }
+#undef GGML_DIO_ROLE
+    return NULL;
+}
+
+#endif
+
 bool ggml_dio_begin(const struct ggml_tensor * node, int index) {
     static _Thread_local int enabled = -1;
     if (enabled < 0) {
@@ -145,7 +267,14 @@ bool ggml_dio_begin(const struct ggml_tensor * node, int index) {
     if (enabled) {
         dio_span_begin(names[node->op]);
         dio_metric("op.node", index);
+#ifdef GGML_DIO_STRUCTURE
+        ggml_dio_label = ggml_dio_node_label(node);
+        if (ggml_dio_label) { dio_span_begin(ggml_dio_label); }
+#endif
     }
     return enabled != 0;
 }
-void ggml_dio_end(const struct ggml_tensor * node) { dio_span_end(names[node->op]); }
+void ggml_dio_end(const struct ggml_tensor * node) {
+    if (ggml_dio_label) { dio_span_end(ggml_dio_label); }
+    dio_span_end(names[node->op]);
+}

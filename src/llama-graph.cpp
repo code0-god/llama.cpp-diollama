@@ -2041,7 +2041,18 @@ ggml_tensor * llm_graph_context::build_norm(
     }
 
     if (mw || mb) {
-        cb(cur, "norm", il);
+        const char * name = "norm";
+#ifdef GGML_DIO_STRUCTURE
+        // The CPU may fuse this norm with its affine multiply: name the executed node.
+        if (mw && il >= 0 && size_t(il) < model.layers.size()) {
+            const auto & layer = model.layers[il];
+            if (mw == layer.attn_norm) { name = "attn_norm"; }
+            else if (mw == layer.ffn_norm) { name = "ffn_norm"; }
+        } else if (mw && il < 0 && mw == model.output_norm) {
+            name = "output_norm";
+        }
+#endif
+        cb(cur, name, il);
     }
 
     if (mw) {
