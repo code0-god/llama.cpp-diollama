@@ -33,7 +33,9 @@ struct Meta {
     Meta() = default;
 
     void reset() {
-        storage_.emplace<NoneMeta>();
+        if (!std::holds_alternative<NoneMeta>(storage_)) {
+            storage_.emplace<NoneMeta>();
+        }
     }
 
     const MetaStorage & storage() const {
