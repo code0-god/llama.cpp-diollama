@@ -65,7 +65,7 @@ bool mul_mat(ggml_tensor * op) {
     const auto & cfg = *gemmini_hw_config_build();
     const gemmini_flush_desc_t flush{false};
     gemmini_command_t cmd;
-    StageSpan flush_span("npu.issue");
+    StageSpan flush_span(submit_span);
     if (gemmini_encode_flush(&flush, &cmd) != GEMMINI_OK || gemmini_issue(transport, &cmd, nullptr) != GEMMINI_OK) { return false; }
     flush_span.end();
     const float ws = packed ? operand_scale(w) : *static_cast<const float *>(w.src[GGML_MAX_SRC-1]->data);
@@ -99,7 +99,7 @@ bool mul_mat(ggml_tensor * op) {
                 for (size_t k = 0; k < K; ++k) { a[i*K+k] = quantize(element(x,k,i,h2,h3),xs); }
             }
             quant.end();
-            StageSpan issue("npu.issue");
+            StageSpan issue(submit_span);
             tiling::Matmul mm;
             mm.dim_i = I; mm.dim_j = J; mm.dim_k = K;
             mm.a = uintptr_t(a.data()); mm.b = uintptr_t(packed ? b.data() : w.data); mm.c = uintptr_t(c.data());

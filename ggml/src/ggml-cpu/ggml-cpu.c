@@ -2976,6 +2976,9 @@ struct ggml_cplan ggml_graph_plan(
     if (n_threads <= 0) {
         n_threads = threadpool ? threadpool->n_threads : GGML_DEFAULT_N_THREADS;
     }
+#ifdef GGML_GEMMINI_DEDICATED_ISSUER
+    n_threads = MIN(n_threads, omp_get_max_threads());
+#endif
 
 #if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
     // Emscripten without pthreads support can only use a single thread

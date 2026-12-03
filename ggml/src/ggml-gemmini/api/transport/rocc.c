@@ -89,6 +89,18 @@ int gemmini_rocc_available(void) {
 
 static const gemmini_transport_t rocc_transport = { NULL, rocc_issue, rocc_drain };
 
-const gemmini_transport_t *gemmini_rocc_transport(void) {
+#ifdef GGML_GEMMINI_DEDICATED_ISSUER
+#include "../../issuer.hpp"
+
+const gemmini_transport_t *ggml_gemmini_direct_transport(void) {
     return &rocc_transport;
+}
+#endif
+
+const gemmini_transport_t *gemmini_rocc_transport(void) {
+#ifdef GGML_GEMMINI_DEDICATED_ISSUER
+    return ggml_gemmini_issuer_transport();
+#else
+    return &rocc_transport;
+#endif
 }

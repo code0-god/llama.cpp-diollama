@@ -4,6 +4,13 @@
 
 namespace ggml::gemmini {
 
+// In dedicated mode the worker encodes/submits and the port owner issues.
+#ifdef GGML_GEMMINI_DEDICATED_ISSUER
+constexpr const char * submit_span = "npu.submit";
+#else
+constexpr const char * submit_span = "npu.issue";
+#endif
+
 // For adjacent stages that share local buffers. Use DIO_SPAN for lexical scopes.
 class StageSpan {
 public:

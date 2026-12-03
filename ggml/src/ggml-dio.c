@@ -1,4 +1,7 @@
 #include "ggml-dio.h"
+#ifdef GGML_GEMMINI_DEDICATED_ISSUER
+#include "ggml-gemmini/issuer-dio.h"
+#endif
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -135,7 +138,11 @@ static _Thread_local const char * ggml_dio_part;
 static _Thread_local const char * ggml_dio_label;
 void ggml_dio_close(void) {
     if (ggml_dio_part) {
+#ifdef GGML_GEMMINI_DEDICATED_ISSUER
+        ggml_gemmini_issuer_call(issuer_part_end, (void *)ggml_dio_part);
+#else
         dio_span_end(ggml_dio_part);
+#endif
         ggml_dio_part = NULL;
     }
 }
@@ -168,7 +175,11 @@ void ggml_dio_enter(const struct ggml_tensor * node) {
     if (part && part != ggml_dio_part) {
         ggml_dio_close();
         ggml_dio_part = part;
+#ifdef GGML_GEMMINI_DEDICATED_ISSUER
+        ggml_gemmini_issuer_call(issuer_part_begin, (void *)part);
+#else
         dio_span_begin(part);
+#endif
     }
 #endif
 }
