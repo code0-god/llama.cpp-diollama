@@ -6,6 +6,10 @@
 #include "llama-hparams.h"
 #include "llama.h"
 
+#ifdef GGML_GEMMINI_PB
+#include "matmul/pb-formats.hpp"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cinttypes>
@@ -1319,6 +1323,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         } else {
             op = info.op;
         }
+
+#ifdef GGML_GEMMINI_PB
+        // Reject before buffer selection can place an incompatible projection on CPU.
+        if (op == GGML_OP_MUL_MAT && tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 &&
+                !ggml::gemmini::pb_supports_weight_type(t_meta->type)) {
+            throw std::runtime_error(format(
+                "Gemmini-PB requires supported block-quantized linear weights; tensor '%s' has type %s",
+                t_meta->name, ggml_type_name(t_meta->type)));
+        }
+#endif
 
         // sanity checks
         if (info.layer == LLM_TENSOR_LAYER_INPUT || info.layer == LLM_TENSOR_LAYER_OUTPUT) {
