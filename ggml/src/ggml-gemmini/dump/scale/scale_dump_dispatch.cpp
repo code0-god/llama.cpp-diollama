@@ -13,7 +13,7 @@
 namespace ggml::gemmini::log::scale {
 #if LOG_DUMP_SCALE
 namespace {
-class ScaleDumpLog : public Log {
+class ScaleDumpLog : public ggml::npu::log::Log {
   public:
     using Log::Log;
 
