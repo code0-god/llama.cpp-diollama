@@ -1314,8 +1314,8 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
 }
 
 uint32_t llama_kv_cache::get_graph_padding() const {
-#ifdef GGML_USE_GEMMINI
-    // Keep the explicit attention extent independent of CPU vs Gemmini execution.
+#ifdef GGML_GEMMINI_TENSOR_ATTENTION
+    // Explicit Gemmini attention scans and quantizes every row in the K/V views.
     // Use smaller graph reuse buckets without changing cache capacity or strides.
     if (v_trans) {
         return 32;
