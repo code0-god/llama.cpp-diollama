@@ -1,7 +1,12 @@
 #pragma once
 #define NPU_ARCH_GEMMINI 1
+#if defined(GGML_GEMMINI_FP32)
+#define NPU_PRECISION_BITS 32
+#define NPU_INPUT_STORAGE_BYTES 4
+#else
 #define NPU_PRECISION_BITS 8
 #define NPU_INPUT_STORAGE_BYTES 1
+#endif
 #define NPU_ACC_BITS 32
 #define NPU_D @NPU_D@
 #define NPU_SPAD_BANKS @NPU_SPAD_BANKS@

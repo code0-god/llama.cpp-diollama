@@ -11,6 +11,12 @@ if(GGML_GEMMINI_PB)
     target_compile_options(ggml-gemmini PRIVATE -fno-fast-math -ffp-contract=off)
     return()
 endif()
+if(GGML_GEMMINI_FP32)
+    target_compile_definitions(ggml-gemmini PUBLIC GGML_GEMMINI_FP32=1 GGML_GEMMINI_TENSOR_ATTENTION=1)
+    target_sources(ggml-gemmini PRIVATE matmul/fp32.cpp)
+    target_compile_options(ggml-gemmini PRIVATE -fno-fast-math -ffp-contract=off)
+    return()
+endif()
 
 target_sources(ggml-gemmini PRIVATE
     matmul.cpp
