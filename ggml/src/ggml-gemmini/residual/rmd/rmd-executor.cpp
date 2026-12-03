@@ -1,0 +1,1147 @@
+#include "../../../ggml-npu-common/profiling/include/npu/trace-context.hpp"
+#include "rmd-executor.hpp"
+
+#include "../../../ggml-npu-common/residual/rmd/rmd-builder.hpp"
+#include "../../../ggml-npu-common/residual/rmd/rmd-compose.hpp"
+#include "../../../ggml-npu-common/residual/direct/direct-types.hpp"
+
+#include "../../ggml-gemmini-args.h"
+
+#include "../../../ggml-npu-common/quantization/common/weight_reader.hpp"
+#include "../../../ggml-npu-common/quantization/common/weight_route.hpp"
+
+#include "matmul/execution.hpp"
+#include "../../../ggml-npu-common/profiling/include/npu/log.hpp"
+
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <new>
+#include <type_traits>
+#include <utility>
+
+namespace ggml::gemmini::rmd {
+
+static_assert(kNativeWeightScaleGroup == QK8_0);
+static_assert(sizeof(elem_t) == GGML_GEMMINI_ACTIVATION_STORAGE_BYTES,
+              "native activation staging must match elem_t storage");
+static_assert(sizeof(elem_t) == GGML_GEMMINI_WEIGHT_STORAGE_BYTES,
+              "native weight staging must match elem_t storage");
+static_assert(GGML_GEMMINI_ACTIVATION_BITS == 16 ? std::is_same_v<elem_t, int16_t>
+                                                 : std::is_same_v<elem_t, int8_t>,
+              "native operand staging must use signed width-native elem_t");
+static_assert(std::is_integral_v<acc_t> && std::is_signed_v<acc_t> && sizeof(acc_t) * 8 >= 32,
+              "native SRMD requires a signed accumulator of at least 32 bits");
+
+namespace {
+
+namespace wreader = quants::wreader;
+namespace wroute  = quants::wroute;
+
+bool checked_mul_i64(int64_t lhs, int64_t rhs, int64_t & out) {
+    const __int128 product = static_cast<__int128>(lhs) * static_cast<__int128>(rhs);
+    if (product > static_cast<__int128>(std::numeric_limits<int64_t>::max()) ||
+        product < static_cast<__int128>(std::numeric_limits<int64_t>::min())) {
+        return false;
+    }
+    out = static_cast<int64_t>(product);
+    return true;
+}
+
+bool checked_add_i64(int64_t lhs, int64_t rhs, int64_t & out) {
+    const __int128 sum = static_cast<__int128>(lhs) + static_cast<__int128>(rhs);
+    if (sum > static_cast<__int128>(std::numeric_limits<int64_t>::max()) ||
+        sum < static_cast<__int128>(std::numeric_limits<int64_t>::min())) {
+        return false;
+    }
+    out = static_cast<int64_t>(sum);
+    return true;
+}
+
+struct WeightGatherCounts {
+    size_t values                       = 0;
+    size_t baseline_address_resolutions = 0;
+    size_t address_resolutions          = 0;
+};
+
+class WeightGather {
+  public:
+    WeightGather(const ggml_gemmini_args_t & args, const wroute::WeightRoutePlan & plan)
+        : args_(args), plan_(plan) {}
+
+    bool valid() const {
+        return plan_.valid &&
+               wroute::weight_route_status(plan_, wroute::WeightExecutionPath::Compact) ==
+                   wroute::WeightRouteStatus::Success;
+    }
+
+    template <typename TileElement>
+    RmdStatus fill_tile(uint32_t             block_id,
+                        const uint16_t *     local_k,
+                        size_t               valid_k,
+                        size_t               col_base,
+                        size_t               valid_cols,
+                        TileElement *        tile,
+                        size_t               tile_stride,
+                        WeightGatherCounts & counts) const {
+        static_assert(std::is_integral_v<TileElement> && std::is_signed_v<TileElement>,
+                      "compact tiles require signed integer elements");
+        if (!valid() || tile == nullptr || tile_stride < valid_cols) {
+            return RmdStatus::execution_failed;
+        }
+
+        std::array<int32_t, kArrayDim * kArrayDim> staged{};
+        size_t                                     address_resolutions = 0;
+        if (wreader::read_code_tile_validated(args_,
+                                              plan_,
+                                              block_id,
+                                              local_k,
+                                              valid_k,
+                                              col_base,
+                                              valid_cols,
+                                              staged.data(),
+                                              address_resolutions) !=
+            wreader::WeightReaderStatus::Success) {
+            return RmdStatus::execution_failed;
+        }
+        for (size_t k = 0; k < valid_k; ++k) {
+            for (size_t col = 0; col < valid_cols; ++col) {
+                if (staged[k * kArrayDim + col] <
+                        static_cast<int64_t>(std::numeric_limits<TileElement>::min()) ||
+                    staged[k * kArrayDim + col] >
+                        static_cast<int64_t>(std::numeric_limits<TileElement>::max())) {
+                    return RmdStatus::overflow;
+                }
+            }
+        }
+        for (size_t k = 0; k < valid_k; ++k) {
+            std::copy_n(staged.data() + k * kArrayDim, valid_cols, tile + k * tile_stride);
+        }
+
+        counts.values                       = valid_k * valid_cols;
+        counts.baseline_address_resolutions = counts.values;
+        counts.address_resolutions          = address_resolutions;
+        return RmdStatus::success;
+    }
+
+    RmdStatus validate_native_packet(const StripePacket & packet) const {
+        std::array<elem_t, kArrayDim * kArrayDim> tile{};
+        for (const BlockDescriptor & block : packet.blocks) {
+            for (size_t k_base = 0; k_base < block.compact_k_count; k_base += kArrayDim) {
+                const size_t valid_k =
+                    std::min(kArrayDim, static_cast<size_t>(block.compact_k_count) - k_base);
+                const uint16_t * local_k = packet.k_indices.data() + block.k_index_offset + k_base;
+                for (size_t col_base = 0; col_base < packet.logical_j; col_base += kArrayDim) {
+                    const size_t valid_cols = std::min(kArrayDim, packet.logical_j - col_base);
+                    WeightGatherCounts ignored{};
+                    const RmdStatus    status = fill_tile(block.block_id,
+                                                          local_k,
+                                                          valid_k,
+                                                          col_base,
+                                                          valid_cols,
+                                                          tile.data(),
+                                                          kArrayDim,
+                                                          ignored);
+                    if (status != RmdStatus::success) {
+                        return status;
+                    }
+                }
+            }
+        }
+        return RmdStatus::success;
+    }
+
+  private:
+    const ggml_gemmini_args_t &     args_;
+    const wroute::WeightRoutePlan & plan_;
+};
+
+enum class CompactExecutorBackend : uint8_t {
+    gemmini_ws,
+    checked_software,
+};
+
+// Owns one matrix in the selected native mvin representation. Logical strides
+// remain element-based; only the transport bytes differ by configured width.
+class NativeOperandBuffer {
+  public:
+    RmdStatus assign(const int32_t * values, size_t count) {
+        if (values == nullptr || count == 0) {
+            return RmdStatus::invalid_arguments;
+        }
+        constexpr int32_t qmin = -(int32_t{1} << (GGML_GEMMINI_ACTIVATION_BITS - 1));
+        constexpr int32_t qmax = (int32_t{1} << (GGML_GEMMINI_ACTIVATION_BITS - 1)) - 1;
+        for (size_t index = 0; index < count; ++index) {
+            if (values[index] < qmin || values[index] > qmax) {
+                return RmdStatus::overflow;
+            }
+        }
+        try {
+#if GGML_GEMMINI_ACTIVATION_BITS == 4
+            const size_t byte_count = count / 2 + count % 2;
+            packed_int4_.assign(byte_count, uint8_t{0});
+            for (size_t index = 0; index < count; ++index) {
+                const uint8_t nibble = static_cast<uint8_t>(values[index]) & 0x0fu;
+                packed_int4_[index / 2] |= static_cast<uint8_t>(nibble << ((index % 2) * 4));
+            }
+#elif GGML_GEMMINI_ACTIVATION_BITS == 8
+            signed_int8_.resize(count);
+            for (size_t index = 0; index < count; ++index) {
+                signed_int8_[index] = static_cast<int8_t>(values[index]);
+            }
+#elif GGML_GEMMINI_ACTIVATION_BITS == 16
+            signed_int16_.resize(count);
+            for (size_t index = 0; index < count; ++index) {
+                signed_int16_[index] = static_cast<int16_t>(values[index]);
+            }
+#else
+#error "unsupported native Gemmini activation width"
+#endif
+        } catch (const std::bad_alloc &) {
+            return RmdStatus::allocation_failure;
+        }
+        return RmdStatus::success;
+    }
+
+    const elem_t * data() const {
+#if GGML_GEMMINI_ACTIVATION_BITS == 4
+        return reinterpret_cast<const elem_t *>(packed_int4_.data());
+#elif GGML_GEMMINI_ACTIVATION_BITS == 8
+        return reinterpret_cast<const elem_t *>(signed_int8_.data());
+#else
+        return reinterpret_cast<const elem_t *>(signed_int16_.data());
+#endif
+    }
+
+  private:
+    std::vector<uint8_t> packed_int4_;
+    std::vector<int8_t>  signed_int8_;
+    std::vector<int16_t> signed_int16_;
+};
+
+} // namespace
+
+
+RmdStatus RmdOutputAssembler::begin(const StripePacket & packet) {
+    packet_     = &packet;
+    output_     = nullptr;
+    correction_ = nullptr;
+    correction_values_.clear();
+    j_tiles_ = (packet.logical_j + kArrayDim - 1) / kArrayDim;
+    if (packet.row_count == 0 || j_tiles_ == 0) {
+        return RmdStatus::invalid_packet;
+    }
+
+    try {
+        tile_offset_.assign(packet.blocks.size(), 0);
+        size_t cursor = 0;
+        for (size_t index = 0; index < packet.blocks.size(); ++index) {
+            tile_offset_[index] = cursor;
+            for (const auto & group : packet.blocks[index].groups) {
+                for (size_t lane = 0; lane < group.lane_positions.size(); ++lane) {
+                    const size_t rows = group.row_offsets[lane + 1] - group.row_offsets[lane];
+                    cursor += ((rows + kArrayDim - 1) / kArrayDim) * j_tiles_;
+                }
+            }
+        }
+        expected_  = cursor;
+        submitted_ = 0;
+        seen_.assign(expected_, 0);
+    } catch (const std::bad_alloc &) {
+        return RmdStatus::allocation_failure;
+    }
+    return RmdStatus::success;
+}
+
+RmdStatus RmdOutputAssembler::begin(const StripePacket & packet, CompressedOutput & output) {
+    const RmdStatus validation = validate_packet(packet);
+    return validation == RmdStatus::success ? begin_validated(packet, output) : validation;
+}
+
+RmdStatus RmdOutputAssembler::begin_validated(const StripePacket & packet,
+                                              CompressedOutput &   output) {
+    const RmdStatus status = begin(packet);
+    if (status != RmdStatus::success)
+        return status;
+    try {
+        output.domain   = CompressedOutput::Domain::block_scaled_int64;
+        output.j_padded = packet.j_padded;
+        output.values.assign(packet.total_output_values, OutputValue{0});
+    } catch (const std::bad_alloc &) {
+        return RmdStatus::allocation_failure;
+    }
+    output_ = &output;
+    return RmdStatus::success;
+}
+
+RmdStatus RmdOutputAssembler::begin(const StripePacket & packet, Correction & correction) {
+    const RmdStatus validation = validate_packet(packet);
+    return validation == RmdStatus::success ? begin_validated(packet, correction) : validation;
+}
+
+RmdStatus RmdOutputAssembler::begin_validated(const StripePacket & packet,
+                                              Correction &         correction) {
+    const RmdStatus status = begin(packet);
+    if (status != RmdStatus::success)
+        return status;
+    size_t count = 0;
+    if (__builtin_mul_overflow(packet.row_count, packet.logical_j, &count)) {
+        return RmdStatus::overflow;
+    }
+    try {
+        correction_values_.assign(count, __int128{0});
+    } catch (const std::bad_alloc &) {
+        return RmdStatus::allocation_failure;
+    }
+    correction_ = &correction;
+    return RmdStatus::success;
+}
+
+RmdStatus RmdOutputAssembler::submit(const PhysicalTile & tile) {
+    if (packet_ == nullptr || (output_ == nullptr && correction_ == nullptr) ||
+        tile.values == nullptr) {
+        return RmdStatus::invalid_arguments;
+    }
+    if (tile.packet_block_index >= packet_->blocks.size()) {
+        return RmdStatus::invalid_arguments;
+    }
+    const BlockDescriptor & block = packet_->blocks[tile.packet_block_index];
+    if (tile.lane_position >= block.active_lane_count ||
+        tile.lane_id != block.lane_ids[tile.lane_position] || tile.j_tile >= j_tiles_) {
+        return RmdStatus::invalid_arguments;
+    }
+
+    // Resolve the packed lane without restoring its removed zero rows.
+    size_t           lane_tiles = 0, lane_rows = 0, selected_offset = 0;
+    const uint16_t * row_ids = nullptr;
+    for (const auto & group : block.groups) {
+        for (size_t lane = 0; lane < group.lane_positions.size(); ++lane) {
+            const size_t first = group.row_offsets[lane];
+            const size_t rows  = group.row_offsets[lane + 1] - first;
+            if (group.lane_positions[lane] == tile.lane_position) {
+                row_ids         = group.row_ids.data() + first;
+                lane_rows       = rows;
+                selected_offset = lane_tiles;
+            }
+            lane_tiles += (rows + kArrayDim - 1) / kArrayDim;
+        }
+    }
+    const size_t row_base = static_cast<size_t>(tile.m_tile) * kArrayDim;
+    if (row_ids == nullptr || row_base >= lane_rows)
+        return RmdStatus::invalid_arguments;
+    const size_t col_base      = static_cast<size_t>(tile.j_tile) * kArrayDim;
+    const size_t expected_rows = std::min(kArrayDim, lane_rows - row_base);
+    const size_t expected_cols = std::min(kArrayDim, packet_->logical_j - col_base);
+    if (tile.valid_rows != expected_rows || tile.valid_cols != expected_cols) {
+        return RmdStatus::invalid_arguments;
+    }
+
+    const size_t slot = tile_offset_[tile.packet_block_index] +
+                        (selected_offset + tile.m_tile) * j_tiles_ + tile.j_tile;
+    if (slot >= seen_.size()) {
+        return RmdStatus::invalid_arguments;
+    }
+    if (seen_[slot] != 0) {
+        return RmdStatus::invalid_arguments; // duplicate tile
+    }
+    seen_[slot] = 1;
+    ++submitted_;
+
+    if (correction_ != nullptr) {
+        // Pruned lane positions are storage indices; the original lane ID sets
+        // radix weight. Multiply by a positive power of two instead of
+        // left-shifting a negative value.
+        const __int128 place = __int128{1} << (packet_->digit_bits * tile.lane_id);
+        for (size_t row = 0; row < tile.valid_rows; ++row) {
+            const size_t destination =
+                static_cast<size_t>(row_ids[row_base + row]) * packet_->logical_j + col_base;
+            for (size_t col = 0; col < tile.valid_cols; ++col) {
+                __int128 contribution = tile.values[row * kArrayDim + col];
+                // Lane/block terms may exceed INT64 and cancel; narrow only in
+                // finish().
+                __int128 & total = correction_values_[destination + col];
+                if (__builtin_mul_overflow(contribution, place, &contribution) ||
+                    __builtin_add_overflow(total, contribution, &total)) {
+                    return RmdStatus::overflow;
+                }
+            }
+        }
+        return RmdStatus::success;
+    }
+
+    const size_t lane_base = block.output_value_offset +
+                             static_cast<size_t>(tile.lane_position) * block.lane_stride_values;
+    for (size_t row = 0; row < tile.valid_rows; ++row) {
+        const size_t destination =
+            lane_base + static_cast<size_t>(row_ids[row_base + row]) * output_->j_padded + col_base;
+        if (destination + tile.valid_cols > output_->values.size()) {
+            return RmdStatus::invalid_packet;
+        }
+        std::copy_n(tile.values + row * kArrayDim,
+                    tile.valid_cols,
+                    output_->values.begin() + static_cast<ptrdiff_t>(destination));
+    }
+    return RmdStatus::success;
+}
+
+RmdStatus RmdOutputAssembler::finish() {
+    if (packet_ == nullptr) {
+        return RmdStatus::invalid_arguments;
+    }
+    RmdStatus status = submitted_ == expected_ ? RmdStatus::success : RmdStatus::invalid_packet;
+    if (status == RmdStatus::success && correction_ != nullptr) {
+        try {
+            BlockScaledInt64Correction staged;
+            staged.values.resize(correction_values_.size());
+            for (size_t index = 0; index < correction_values_.size(); ++index) {
+                const __int128 value = correction_values_[index];
+                if (value > std::numeric_limits<int64_t>::max() ||
+                    value < std::numeric_limits<int64_t>::min()) {
+                    status = RmdStatus::overflow;
+                    break;
+                }
+                staged.values[index] = static_cast<int64_t>(value);
+            }
+            if (status == RmdStatus::success) {
+                *correction_ = std::move(staged);
+            }
+        } catch (const std::bad_alloc &) {
+            status = RmdStatus::allocation_failure;
+        }
+    }
+    packet_     = nullptr;
+    output_     = nullptr;
+    correction_ = nullptr;
+    correction_values_.clear();
+    seen_.clear();
+    tile_offset_.clear();
+    return status;
+}
+
+void collect_packet_metrics(const StripePacket & packet, RmdExecutionMetrics & metrics) {
+    metrics.residual_observations_valid = packet.residual_observations_valid;
+    metrics.digit_bits                  = packet.digit_bits;
+    metrics.residual_nnz                = packet.residual_event_count;
+    metrics.residual_min                = packet.residual_min;
+    metrics.residual_max                = packet.residual_max;
+    metrics.required_planes             = packet.required_planes;
+    metrics.digit_nnz                   = packet.digit_nnz;
+    metrics.original_rows               = packet.row_count;
+    metrics.logical_k                   = packet.logical_k;
+    metrics.logical_j                   = packet.logical_j;
+    metrics.array_dim                   = packet.array_dim;
+    metrics.active_original_rows        = packet.active_original_rows;
+    metrics.active_original_rows_valid  = packet.active_original_rows_valid;
+    metrics.original_rows_after_pruning = packet.row_count;
+    metrics.lane_rows_before_pruning =
+        packet.blocks.size() * packet.lane_capacity * packet.row_count;
+    metrics.lane_rows_after_pruning = 0;
+    metrics.group_rows_padded       = 0;
+    metrics.group_active_k_count    = 0;
+    metrics.group_padded_k_count    = 0;
+    metrics.source_residual_macs    = packet.residual_event_count * packet.logical_j;
+    metrics.useful_digit_macs       = packet.digit_nnz * packet.logical_j;
+    metrics.activation_payload_bytes =
+        packet.stacked_activation.signed_int8.size() +
+        packet.stacked_activation.signed_int16.size() * sizeof(int16_t);
+    metrics.active_blocks            = packet.blocks.size();
+    metrics.active_lanes             = 0;
+    metrics.compact_k_count          = 0;
+    metrics.padded_k_count           = 0;
+    metrics.block_padding_zeros      = 0;
+    metrics.row_padding_zeros        = 0;
+    metrics.compressed_output_values = packet.total_output_values;
+    metrics.packet_bytes = packet.blocks.size() * sizeof(BlockDescriptor) +
+                           packet.k_indices.size() * sizeof(uint16_t) +
+                           packet.stacked_activation.signed_int8.size() * sizeof(int8_t) +
+                           packet.stacked_activation.signed_int16.size() * sizeof(int16_t) +
+                           sizeof(StripePacket);
+
+    const size_t m_tiles                        = (packet.row_count + kArrayDim - 1) / kArrayDim;
+    const size_t j_tiles                        = (packet.logical_j + kArrayDim - 1) / kArrayDim;
+    metrics.physical_tile_count                 = 0;
+    metrics.matmul_call_count                   = 0;
+    metrics.lane_group_count                    = 0;
+    metrics.baseline_stacked_i_tile_count       = 0;
+    metrics.stacked_i_tile_count                = 0;
+    metrics.weight_values_gathered              = 0;
+    metrics.weight_baseline_address_resolutions = 0;
+    metrics.weight_address_resolutions          = 0;
+
+    for (const BlockDescriptor & block : packet.blocks) {
+        metrics.active_lanes += block.active_lane_count;
+        metrics.compact_k_count += block.compact_k_count;
+        metrics.padded_k_count += block.padded_k_count;
+        metrics.baseline_stacked_i_tile_count +=
+            (block.padded_k_count / kArrayDim) * block.active_lane_count * m_tiles * j_tiles;
+        metrics.packet_bytes += block.groups.size() * sizeof(LaneGroupDescriptor);
+        for (const LaneGroupDescriptor & group : block.groups) {
+            metrics.packet_bytes += group.lane_positions.size() * sizeof(uint8_t) +
+                                    group.row_ids.size() * sizeof(uint16_t);
+            const size_t valid_rows = group.row_ids.size();
+            metrics.lane_rows_after_pruning += valid_rows;
+            for (size_t lane = 0; lane < group.lane_positions.size(); ++lane) {
+                const size_t rows = group.row_offsets[lane + 1] - group.row_offsets[lane];
+                metrics.physical_tile_count += ((rows + kArrayDim - 1) / kArrayDim) * j_tiles;
+            }
+            const size_t stacked_rows = align_up(valid_rows, kArrayDim);
+            metrics.group_rows_padded += stacked_rows;
+            metrics.group_active_k_count += static_cast<size_t>(__builtin_popcount(group.k_mask));
+            metrics.group_padded_k_count += group.padded_k_count;
+            const size_t k_pad =
+                group.padded_k_count - static_cast<size_t>(__builtin_popcount(group.k_mask));
+            metrics.block_padding_zeros += stacked_rows * k_pad;
+            metrics.row_padding_zeros += (stacked_rows - valid_rows) * group.padded_k_count;
+        }
+    }
+    metrics.j_padding_zeros =
+        (packet.j_padded - packet.logical_j) * packet.row_count * metrics.active_lanes;
+    metrics.metadata_host_bytes = metrics.packet_bytes - metrics.activation_payload_bytes;
+}
+
+void collect_direct_metrics(const residual::DirectStripePayload & payload,
+                            RmdExecutionMetrics &                 metrics) {
+    metrics.residual_observations_valid = true;
+    metrics.active_original_rows_valid  = true;
+    metrics.digit_bits                  = GGML_GEMMINI_ACTIVATION_BITS;
+    metrics.residual_nnz                = payload.events.size();
+    metrics.original_rows               = payload.row_count;
+    metrics.logical_k                   = payload.logical_k;
+    metrics.logical_j                   = payload.logical_j;
+    metrics.array_dim                   = kArrayDim;
+    metrics.original_rows_after_pruning = payload.row_count;
+    metrics.source_residual_macs        = payload.events.size() * payload.logical_j;
+    metrics.activation_payload_bytes    = payload.events.size() * sizeof(int32_t);
+    metrics.metadata_host_bytes =
+        sizeof(payload) +
+        payload.events.size() * (sizeof(residual::ResidualEvent) - sizeof(int32_t));
+    metrics.correction_bytes =
+        payload.events.empty() ? 0 : payload.row_count * payload.logical_j * sizeof(OutputValue);
+    metrics.residual_min = metrics.residual_max = 0;
+    metrics.required_planes                     = 0;
+    metrics.digit_nnz = metrics.active_original_rows = 0;
+    for (size_t index = 0; index < payload.events.size(); ++index) {
+        const auto & event = payload.events[index];
+        metrics.residual_min =
+            index == 0 ? event.residual : std::min(metrics.residual_min, event.residual);
+        metrics.residual_max =
+            index == 0 ? event.residual : std::max(metrics.residual_max, event.residual);
+        metrics.active_original_rows +=
+            index == 0 || payload.events[index - 1].local_row != event.local_row;
+        NativeBalancedDigits digits;
+        if (decompose_balanced_radix(event.residual, GGML_GEMMINI_ACTIVATION_BITS, digits) !=
+            RmdStatus::success) {
+            metrics.residual_observations_valid = false;
+            return;
+        }
+        metrics.required_planes = std::max(metrics.required_planes, digits.active_lane_count);
+        for (int32_t digit : digits.digits)
+            metrics.digit_nnz += digit != 0;
+    }
+}
+
+static RmdStatus validate_execution_request(const ggml_gemmini_args_t & args,
+                                            const StripePacket &        packet) {
+    const RmdStatus validation = validate_packet(packet);
+    if (validation != RmdStatus::success) {
+        return validation;
+    }
+    if (packet.logical_j != args.J || packet.logical_k != args.K) {
+        return RmdStatus::invalid_arguments;
+    }
+    return RmdStatus::success;
+}
+
+static RmdStatus compact_plan_status(const ggml_gemmini_args_t &     args,
+                                     const wroute::WeightRoutePlan & plan) {
+    if (!plan.valid) {
+        return RmdStatus::unsupported_route;
+    }
+    if (wroute::weight_route_status(plan, wroute::WeightExecutionPath::Compact) !=
+        wroute::WeightRouteStatus::Success) {
+        return RmdStatus::unsupported_route;
+    }
+    // A populated activation buffer identifies the runtime artifact width. Some
+    // focused packet tests intentionally omit it, but a present identity may
+    // never disagree with the weight reader selected for this compact request.
+    if (args.A.valid() && args.A.bits != plan.weight_bits) {
+        return RmdStatus::unsupported_route;
+    }
+    return RmdStatus::success;
+}
+
+namespace detail {
+struct RmdAssemblerAccess {
+    template <typename Output>
+    static RmdStatus
+    begin(RmdOutputAssembler & assembler, const StripePacket & packet, Output & output) {
+        return assembler.begin_validated(packet, output);
+    }
+};
+} // namespace detail
+
+template <CompactExecutorBackend Backend, typename Output>
+RmdStatus execute_rmd_stripe_impl(const ggml_gemmini_args_t &     args,
+                                  const StripePacket &            packet,
+                                  const wroute::WeightRoutePlan & plan,
+                                  Output &                        output,
+                                  RmdExecutionMetrics * metrics) {
+    trace::ScopedRole   residual_role(GEMMINI_TRACE_ROLE_RESIDUAL);
+    RmdExecutionMetrics staged_metrics{};
+    if (metrics != nullptr)
+        staged_metrics.timing_identity = metrics->timing_identity;
+    staged_metrics.timing_identity.interval.layer = args.matmul_layer.c_str();
+    staged_metrics.timing_identity.identity_mask |= GEMMINI_CYCLE_HAS_STRIPE_ID;
+    staged_metrics.timing_identity.stripe_id = packet.stripe_id;
+    auto *                    measured       = metrics != nullptr ? &staged_metrics : nullptr;
+    detail::RmdHostStageScope preparation(measured, RmdHostStage::preparation);
+    const WeightGather        weights(args, plan);
+    if (!weights.valid())
+        return RmdStatus::unsupported_route;
+    const bool h1_scu = false;
+    const bool legacy_external = false;
+    const bool scu_final           = false;
+    const bool single_compact_call = scu_final || legacy_external;
+    if (scu_final && (packet.digit_bits != 4 && packet.digit_bits != 8))
+        return RmdStatus::unsupported_route;
+    if constexpr (Backend == CompactExecutorBackend::gemmini_ws) {
+        if (packet.digit_bits != std::numeric_limits<elem_t>::digits + 1 || scu_final)
+            return RmdStatus::unsupported_route; // no incompatible raw-WS fallback
+    }
+    if constexpr (Backend != CompactExecutorBackend::checked_software) {
+        if (packet.digit_bits != GGML_GEMMINI_ACTIVATION_BITS ||
+            plan.weight_bits != GGML_GEMMINI_WEIGHT_BITS || packet.digit_bits != plan.weight_bits) {
+            return RmdStatus::unsupported_route;
+        }
+    }
+    if (legacy_external) {
+        for (const BlockDescriptor & block : packet.blocks) {
+            for (size_t column = 0; column < packet.logical_j; ++column) {
+                const auto metadata =
+                    wreader::read_scale_validated(args, plan, column, block.block_id);
+                if (metadata.status == wreader::WeightReaderStatus::ScaleOverflow)
+                    return RmdStatus::overflow;
+                if (!metadata.ok() ||
+                    metadata.domain != wroute::WeightScaleDomain::IntegerBlockTimesColumn)
+                    return RmdStatus::unsupported_route;
+                const auto column_scale =
+                    wreader::read_column_scale_validated(args, plan, column, 0);
+                if (!column_scale.ok() || metadata.column_scale != column_scale.column_scale)
+                    return RmdStatus::unsupported_route;
+            }
+        }
+    }
+    if constexpr (Backend != CompactExecutorBackend::checked_software) {
+        // Validated immutable native H1 storage and matching widths already
+        // bound every code. Other layouts still need the pre-dispatch scan.
+        if (!plan.native_weight_blocks || (plan.route != wroute::WeightRouteKind::H1)) {
+            const RmdStatus native_status = weights.validate_native_packet(packet);
+            if (native_status != RmdStatus::success) {
+                return native_status;
+            }
+        }
+    }
+
+
+    Output             staged_output;
+    RmdOutputAssembler assembler;
+    const RmdStatus    begin_status =
+        detail::RmdAssemblerAccess::begin(assembler, packet, staged_output);
+    if (begin_status != RmdStatus::success) {
+        return begin_status;
+    }
+
+    const size_t j_tiles                = (packet.logical_j + kArrayDim - 1) / kArrayDim;
+    size_t       matmul_call_count      = 0;
+    size_t       lane_group_count       = 0;
+    size_t       stacked_i_tile_count   = 0;
+    size_t       weight_values_gathered = 0;
+    size_t       weight_baseline_address_resolutions = 0;
+    size_t       weight_address_resolutions          = 0;
+    size_t       logical_dot_result_bytes            = 0;
+
+    size_t max_stacked_rows = 0;
+    for (const BlockDescriptor & block : packet.blocks) {
+        for (const LaneGroupDescriptor & group : block.groups) {
+            const size_t stacked_rows = align_up(group.row_ids.size(), kArrayDim);
+            max_stacked_rows          = std::max(max_stacked_rows, stacked_rows);
+        }
+    }
+
+    std::vector<OutputValue>           stacked_values;
+    std::vector<int32_t>               weight_tile;
+    NativeOperandBuffer                native_weight_tile;
+    std::vector<acc_t>                 ws_values;
+    std::vector<uint64_t>              block_scales;
+    std::vector<uint32_t>              scu_carriers;
+    std::vector<int32_t>               compact_weights;
+    try {
+        stacked_values.assign(max_stacked_rows * kArrayDim, OutputValue{0});
+        weight_tile.assign(kArrayDim * kArrayDim, int32_t{0});
+        if constexpr (Backend == CompactExecutorBackend::gemmini_ws) {
+            ws_values.assign(max_stacked_rows * kArrayDim, acc_t{0});
+        }
+        if (single_compact_call)
+            compact_weights.resize(kBlockSize * kArrayDim);
+        if (scu_final) {
+            scu_carriers.resize(kArrayDim);
+        } else {
+            block_scales.assign(kArrayDim, uint64_t{0});
+        }
+    } catch (const std::bad_alloc &) {
+        return RmdStatus::allocation_failure;
+    }
+    preparation.finish();
+
+    for (size_t block_index = 0; block_index < packet.blocks.size(); ++block_index) {
+        detail::RmdHostStageScope block_preparation(measured, RmdHostStage::preparation);
+        const BlockDescriptor &   block = packet.blocks[block_index];
+        lane_group_count += block.groups.size();
+        std::array<std::array<uint16_t, kBlockSize>, kMaxNativeRadixLanes> group_k{};
+        std::array<size_t, kMaxNativeRadixLanes>                           group_k_counts{};
+        for (size_t group_index = 0; group_index < block.groups.size(); ++group_index) {
+            for (uint32_t remaining = block.groups[group_index].k_mask; remaining != 0;
+                 remaining &= remaining - 1) {
+                group_k[group_index][group_k_counts[group_index]++] =
+                    static_cast<uint16_t>(__builtin_ctz(remaining));
+            }
+        }
+        block_preparation.finish();
+
+        for (size_t j_tile = 0; j_tile < j_tiles; ++j_tile) {
+            const size_t col_base   = j_tile * kArrayDim;
+            const size_t valid_cols = std::min(kArrayDim, packet.logical_j - col_base);
+
+            {
+                detail::RmdHostStageScope scale_metadata(measured,
+                                                         RmdHostStage::block_scale_metadata);
+                for (size_t col = 0; col < valid_cols; ++col) {
+                        if (plan.scales.row_header_mode || plan.scales.scalar_mode ||
+                            plan.scales.channel_mode) {
+                            block_scales[col] = 1;
+                        } else {
+                            const auto metadata = wreader::read_scale_validated(
+                                args, plan, col_base + col, block.block_id);
+                            if (metadata.status == wreader::WeightReaderStatus::ScaleOverflow)
+                                return RmdStatus::overflow;
+                            if (!metadata.ok() ||
+                                metadata.domain !=
+                                    wroute::WeightScaleDomain::IntegerBlockTimesColumn)
+                                return RmdStatus::unsupported_route;
+                            block_scales[col] = metadata.integer_block_scale;
+                        }
+                }
+                staged_metrics.block_scale_values_bytes +=
+                    valid_cols * (scu_final ? sizeof(uint32_t) : sizeof(uint64_t));
+            }
+
+            for (size_t group_index = 0; group_index < block.groups.size(); ++group_index) {
+                const LaneGroupDescriptor & group   = block.groups[group_index];
+                const size_t                k_tiles = group.padded_k_count / kArrayDim;
+                const size_t stacked_rows           = align_up(group.row_ids.size(), kArrayDim);
+                const size_t stacked_value_count    = stacked_rows * kArrayDim;
+                std::fill_n(stacked_values.begin(), stacked_value_count, OutputValue{0});
+
+                if (single_compact_call) {
+                    const size_t compact_k    = group_k_counts[group_index];
+                    const size_t logical_rows = group.row_ids.size();
+                    // The gather primitive is DIM-sized, not the NPU request.
+                    // Append every selected row before the ONE logical K<=32 call.
+                    for (size_t base = 0; base < compact_k; base += kArrayDim) {
+                        const size_t              count = std::min(kArrayDim, compact_k - base);
+                        WeightGatherCounts        gathered{};
+                        detail::RmdHostStageScope gather(measured, RmdHostStage::weight_gather);
+                        const auto                status =
+                            weights.fill_tile(block.block_id,
+                                              group_k[group_index].data() + base,
+                                              count,
+                                              col_base,
+                                              valid_cols,
+                                              compact_weights.data() + base * kArrayDim,
+                                              kArrayDim,
+                                              gathered);
+                        gather.finish();
+                        if (status != RmdStatus::success)
+                            return status;
+                        weight_values_gathered += gathered.values;
+                        weight_baseline_address_resolutions +=
+                            gathered.baseline_address_resolutions;
+                        weight_address_resolutions += gathered.address_resolutions;
+                    }
+                    ++matmul_call_count;
+                    // One provider call may contain multiple physical K fragments.
+                    stacked_i_tile_count +=
+                        (stacked_rows / kArrayDim) * ((compact_k + kArrayDim - 1) / kArrayDim);
+                    logical_dot_result_bytes += logical_rows * valid_cols * sizeof(OutputValue);
+                    if constexpr (Backend == CompactExecutorBackend::checked_software) {
+                        const auto digit = [&](size_t row, size_t k) -> int32_t {
+                            const size_t index =
+                                group.activation_offset + row * group.padded_k_count + k;
+                            return packet.stacked_activation.signed_int8[index];
+                        };
+                        const size_t fragment_k = std::min(kArrayDim, kBlockSize);
+                        for (size_t row = 0; row < logical_rows; ++row) {
+                            for (size_t col = 0; col < valid_cols; ++col) {
+                                    int64_t raw = 0;
+                                    for (size_t k = 0; k < compact_k; ++k)
+                                        raw += int64_t(digit(row, k)) *
+                                               compact_weights[k * kArrayDim + col];
+                                    stacked_values[row * kArrayDim + col] = raw;
+                            }
+                        }
+                    }
+                } else
+                    for (size_t k_tile = 0; k_tile < k_tiles; ++k_tile) {
+                        const size_t k_base = k_tile * kArrayDim;
+                        const size_t valid_k =
+                            group_k_counts[group_index] > k_base
+                                ? std::min(kArrayDim, group_k_counts[group_index] - k_base)
+                                : 0;
+                        if (valid_k == 0) {
+                            continue;
+                        }
+                        ++matmul_call_count;
+                        stacked_i_tile_count += stacked_rows / kArrayDim;
+                        logical_dot_result_bytes +=
+                            group.row_ids.size() * valid_cols * sizeof(OutputValue);
+                        WeightGatherCounts        gather_counts{};
+                        detail::RmdHostStageScope gather(measured, RmdHostStage::weight_gather);
+                        const RmdStatus           gather_status =
+                            weights.fill_tile(block.block_id,
+                                              group_k[group_index].data() + k_base,
+                                              valid_k,
+                                              col_base,
+                                              valid_cols,
+                                              weight_tile.data(),
+                                              kArrayDim,
+                                              gather_counts);
+                        gather.finish();
+                        if (gather_status != RmdStatus::success) {
+                            return gather_status;
+                        }
+                        weight_values_gathered += gather_counts.values;
+                        weight_baseline_address_resolutions +=
+                            gather_counts.baseline_address_resolutions;
+                        weight_address_resolutions += gather_counts.address_resolutions;
+                        const size_t activation_offset = group.activation_offset + k_base;
+                        if constexpr (Backend == CompactExecutorBackend::gemmini_ws) {
+                            const RmdStatus staging_status =
+                                native_weight_tile.assign(weight_tile.data(), weight_tile.size());
+                            if (staging_status != RmdStatus::success) {
+                                return staging_status;
+                            }
+                            const elem_t * native_activation_tile = nullptr;
+#if GGML_GEMMINI_ACTIVATION_BITS == 4 || GGML_GEMMINI_ACTIVATION_BITS == 8
+                            native_activation_tile =
+                                packet.stacked_activation.signed_int8.data() + activation_offset;
+#else
+                            native_activation_tile =
+                                packet.stacked_activation.signed_int16.data() + activation_offset;
+#endif
+                            const elem_t * native_weight = native_weight_tile.data();
+                            if (native_activation_tile == nullptr || native_weight == nullptr) {
+                                return RmdStatus::execution_failed;
+                            }
+                            ++staged_metrics.ws_call_count;
+                            std::fill_n(ws_values.begin(), stacked_value_count, acc_t{0});
+#if LOG_CYCLE
+                            const log::ScopedWsCycleIdentity ws_scope(
+                                staged_metrics.timing_identity, "gemmini_hw_residual");
+#endif
+                            tiled_matmul(args.transport ? *args.transport : *gemmini_rocc_transport(), group.row_ids.size(),
+                                         valid_cols,
+                                         valid_k,
+                                         native_activation_tile,
+                                         native_weight,
+                                         nullptr,
+                                         ws_values.data(),
+                                         group.padded_k_count,
+                                         kArrayDim,
+                                         0,
+                                         kArrayDim,
+                                         1.0f,
+                                         1.0f,
+                                         1.0f,
+                                         GEMMINI_ACT_NONE,
+                                         ACC_SCALE_IDENTITY,
+                                         ACC_SCALE_IDENTITY,
+                                         false,
+                                         1,
+                                         1,
+                                         1,
+                                         false,
+                                         false,
+                                         true,
+                                         false,
+                                         0,
+                                         WS);
+                            detail::RmdHostStageScope accumulate(
+                                measured, RmdHostStage::dot_output_accumulate);
+                            for (size_t row = 0; row < stacked_rows; ++row) {
+                                OutputValue * accumulator = stacked_values.data() + row * kArrayDim;
+                                for (size_t col = 0; col < valid_cols; ++col) {
+                                    if (!checked_add_i64(accumulator[col],
+                                                         ws_values[row * kArrayDim + col],
+                                                         accumulator[col])) {
+                                        return RmdStatus::overflow;
+                                    }
+                                }
+                            }
+                        } else {
+                            const auto accumulate = [&](auto read_digit) {
+                                for (size_t row = 0; row < stacked_rows; ++row) {
+                                    OutputValue * accumulator =
+                                        stacked_values.data() + row * kArrayDim;
+                                    for (size_t k = 0; k < valid_k; ++k) {
+                                        const int64_t digit =
+                                            read_digit(row * group.padded_k_count + k);
+                                        if (digit == 0) {
+                                            continue;
+                                        }
+                                        const int32_t * weight_row =
+                                            weight_tile.data() + k * kArrayDim;
+                                        for (size_t col = 0; col < valid_cols; ++col) {
+                                            int64_t product = 0;
+                                            if (!checked_mul_i64(digit, weight_row[col], product) ||
+                                                !checked_add_i64(
+                                                    accumulator[col], product, accumulator[col])) {
+                                                return RmdStatus::overflow;
+                                            }
+                                        }
+                                    }
+                                }
+                                return RmdStatus::success;
+                            };
+                            RmdStatus dot_status;
+                            if (packet.digit_bits == 4 || packet.digit_bits == 8) {
+                                const int8_t * activation =
+                                    packet.stacked_activation.signed_int8.data() +
+                                    activation_offset;
+                                dot_status =
+                                    accumulate([&](size_t index) { return activation[index]; });
+                            } else if (packet.digit_bits == 16) {
+                                const int16_t * activation =
+                                    packet.stacked_activation.signed_int16.data() +
+                                    activation_offset;
+                                dot_status =
+                                    accumulate([&](size_t index) { return activation[index]; });
+                            } else {
+                                return RmdStatus::invalid_packet;
+                            }
+                            if (dot_status != RmdStatus::success)
+                                return dot_status;
+                        }
+                    }
+
+                if (!scu_final) {
+                    detail::RmdHostStageScope block_scale(measured,
+                                                          RmdHostStage::block_scale_apply);
+
+                    for (size_t row = 0; row < stacked_rows; ++row) {
+                        OutputValue * accumulator = stacked_values.data() + row * kArrayDim;
+                        for (size_t col = 0; col < valid_cols; ++col) {
+                            if (block_scales[col] >
+                                    static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+                                !checked_mul_i64(accumulator[col],
+                                                 static_cast<int64_t>(block_scales[col]),
+                                                 accumulator[col])) {
+                                return RmdStatus::overflow;
+                            }
+                        }
+                    }
+                    block_scale.finish();
+
+                } // legacy block scale only
+
+                detail::RmdHostStageScope reconstruct(measured,
+                                                      RmdHostStage::radix_reconstruct_combine);
+                for (size_t group_lane = 0; group_lane < group.lane_positions.size();
+                     ++group_lane) {
+                    const uint8_t lane_position = group.lane_positions[group_lane];
+                    const size_t  lane_row_base = group.row_offsets[group_lane];
+                    const size_t  lane_rows     = group.row_offsets[group_lane + 1] - lane_row_base;
+                    for (size_t m_tile = 0; m_tile < (lane_rows + kArrayDim - 1) / kArrayDim;
+                         ++m_tile) {
+                        const size_t row_base   = m_tile * kArrayDim;
+                        const size_t valid_rows = std::min(kArrayDim, lane_rows - row_base);
+                        PhysicalTile tile{};
+                        tile.packet_block_index = static_cast<uint32_t>(block_index);
+                        tile.lane_position      = lane_position;
+                        tile.lane_id            = block.lane_ids[lane_position];
+                        tile.m_tile             = static_cast<uint32_t>(m_tile);
+                        tile.j_tile             = static_cast<uint32_t>(j_tile);
+                        tile.valid_rows         = static_cast<uint16_t>(valid_rows);
+                        tile.valid_cols         = static_cast<uint16_t>(valid_cols);
+                        tile.values =
+                            stacked_values.data() + (lane_row_base + row_base) * kArrayDim;
+                        const RmdStatus submit_status = assembler.submit(tile);
+                        if (submit_status != RmdStatus::success) {
+                            return submit_status;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    detail::RmdHostStageScope reconstruct(measured, RmdHostStage::radix_reconstruct_combine);
+    const RmdStatus           finish_status = assembler.finish();
+    reconstruct.finish();
+    if (finish_status != RmdStatus::success) {
+        return finish_status;
+    }
+
+    output = std::move(staged_output);
+    if (metrics != nullptr) {
+        collect_packet_metrics(packet, staged_metrics);
+        if constexpr (std::is_same_v<Output, Correction>) {
+            staged_metrics.compressed_output_values = 0;
+            staged_metrics.correction_bytes =
+                packet.row_count * packet.logical_j * sizeof(OutputValue);
+        }
+        staged_metrics.matmul_call_count          = matmul_call_count;
+        staged_metrics.lane_group_count           = lane_group_count;
+        staged_metrics.stacked_i_tile_count       = stacked_i_tile_count;
+        staged_metrics.weight_values_gathered     = weight_values_gathered;
+        staged_metrics.gathered_weight_host_bytes = weight_values_gathered * sizeof(int32_t);
+        staged_metrics.issued_mac_capacity =
+            stacked_i_tile_count * kArrayDim * kArrayDim * kArrayDim;
+        staged_metrics.logical_dot_result_bytes            = logical_dot_result_bytes;
+        staged_metrics.weight_baseline_address_resolutions = weight_baseline_address_resolutions;
+        staged_metrics.weight_address_resolutions          = weight_address_resolutions;
+        staged_metrics.packet_call_count                   = 1;
+        if constexpr (Backend == CompactExecutorBackend::gemmini_ws) {
+            staged_metrics.ws_call_count = matmul_call_count;
+        }
+        *metrics = std::move(staged_metrics);
+    }
+    return RmdStatus::success;
+}
+
+template <typename Execute>
+RmdStatus execute_block_correction(const ggml_gemmini_args_t & args,
+                                   const StripePacket &        packet,
+                                   Correction &                output,
+                                   RmdExecutionMetrics *       metrics,
+                                   Execute                     execute,
+                                   [[maybe_unused]] bool       npu_residual = false) {
+    CompressedOutput            compressed;
+    RmdExecutionMetrics         staged_metrics;
+    RmdExecutionMetrics * const staged = metrics != nullptr ? &staged_metrics : nullptr;
+    const RmdStatus             status = execute(compressed, staged);
+    if (status != RmdStatus::success)
+        return status;
+    Correction staged_output = BlockScaledInt64Correction{};
+    const RmdStatus compose = compose_block_rmd_output(args, packet, compressed, staged_output);
+    if (compose != RmdStatus::success)
+        return compose;
+    output.swap(staged_output);
+    if (metrics != nullptr) {
+        staged_metrics.compressed_output_values = 0;
+        *metrics                                = std::move(staged_metrics);
+    }
+    return RmdStatus::success;
+}
+
+
+
+
+
+
+
+
+
+
+template <typename Output>
+static RmdStatus
+execute_rmd_stripe_ws_output(const ggml_gemmini_args_t &     args,
+                             const StripePacket &            packet,
+                             Output &                        output,
+                             RmdExecutionMetrics *           metrics,
+                             const wroute::WeightRoutePlan * shared_plan = nullptr) {
+    const wroute::WeightRoutePlan plan =
+        shared_plan != nullptr
+            ? *shared_plan
+            : wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::Residual);
+    const RmdStatus plan_status = compact_plan_status(args, plan);
+    if (plan_status != RmdStatus::success) {
+        return plan_status;
+    }
+    const RmdStatus validation = validate_execution_request(args, packet);
+    if (validation != RmdStatus::success) {
+        return validation;
+    }
+
+#if !defined(__riscv)
+    if (std::holds_alternative<quants::act::block::Meta>(args.act_quant.storage())) {
+        return RmdStatus::unsupported_route;
+    }
+#endif
+
+    if (plan.route == wroute::WeightRouteKind::H1) {
+        return execute_rmd_stripe_impl<CompactExecutorBackend::checked_software>(
+            args, packet, plan, output, metrics);
+    }
+
+#if !defined(__riscv)
+    (void)output;
+    (void)metrics;
+    return RmdStatus::unsupported_route;
+#else
+    return execute_rmd_stripe_impl<CompactExecutorBackend::gemmini_ws>(
+        args, packet, plan, output, metrics);
+#endif
+}
+
+RmdStatus execute_rmd_stripe_ws(const ggml_gemmini_args_t & args,
+                                const StripePacket &        packet,
+                                CompressedOutput &          output,
+                                RmdExecutionMetrics *       metrics) {
+    return execute_rmd_stripe_ws_output(args, packet, output, metrics);
+}
+
+RmdStatus execute_rmd_stripe_ws(const ggml_gemmini_args_t & args,
+                                const StripePacket &        packet,
+                                Correction &                output,
+                                RmdExecutionMetrics *       metrics) {
+    if (std::holds_alternative<quants::act::block::Meta>(args.act_quant.storage())) {
+        return execute_block_correction(
+            args,
+            packet,
+            output,
+            metrics,
+            [&](CompressedOutput & compressed, RmdExecutionMetrics * staged) {
+                return execute_rmd_stripe_ws_output(args, packet, compressed, staged);
+            });
+    }
+    return execute_rmd_stripe_ws_output(args, packet, output, metrics);
+}
+
+namespace detail {
+RmdStatus execute_rmd_stripe_ws_with_weights(const ggml_gemmini_args_t & args,
+                                             const StripePacket &        packet,
+                                             Correction &                correction,
+                                             RmdWeightPreparation &      weights,
+                                             RmdExecutionMetrics *       metrics) {
+    if (std::holds_alternative<quants::act::block::Meta>(args.act_quant.storage())) {
+        return execute_block_correction(
+            args,
+            packet,
+            correction,
+            metrics,
+            [&](CompressedOutput & compressed, RmdExecutionMetrics * staged) {
+                return execute_rmd_stripe_ws_output(
+                    args, packet, compressed, staged, &weights.route_plan(args));
+            });
+    }
+    return execute_rmd_stripe_ws_output(
+        args, packet, correction, metrics, &weights.route_plan(args));
+}
+
+
+
+
+} // namespace detail
+
+
+} // namespace ggml::gemmini::rmd

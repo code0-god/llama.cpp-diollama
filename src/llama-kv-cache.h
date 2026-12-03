@@ -295,6 +295,8 @@ private:
 
     bool v_trans = true;  // the value tensor is transposed
 
+    uint32_t get_graph_padding() const;
+
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
 

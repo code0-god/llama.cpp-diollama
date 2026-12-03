@@ -78,6 +78,9 @@
 #include "ggml-virtgpu.h"
 #endif
 
+#ifdef GGML_USE_GEMMINI
+#include "ggml-gemmini.h"
+#endif
 #ifdef GGML_USE_CANN
 #include "ggml-cann.h"
 #endif
@@ -159,6 +162,9 @@ struct ggml_backend_registry {
 #endif
 #ifdef GGML_USE_HEXAGON
         register_backend(ggml_backend_hexagon_reg());
+#endif
+#ifdef GGML_USE_GEMMINI
+        register_backend(ggml_backend_gemmini_reg());
 #endif
 #ifdef GGML_USE_CANN
         register_backend(ggml_backend_cann_reg());

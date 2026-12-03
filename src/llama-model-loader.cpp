@@ -1538,6 +1538,21 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     struct ggml_tensor * tensor = ggml_dup_tensor(ctx, &t_meta);
     ggml_set_name(tensor, ggml_get_name(&t_meta));
 
+#ifdef GGML_USE_GEMMINI
+    if (tensor->type == GGML_TYPE_I8) {
+        const std::string name = tn.str() + ".scale";
+        if (const ggml_tensor * meta = get_tensor_meta(name.c_str())) {
+            if (meta->type != GGML_TYPE_F32 || !ggml_is_scalar(meta)) {
+                throw std::runtime_error(format("invalid I8 scale: %s", name.c_str()));
+            }
+            ggml_tensor * scale = ggml_dup_tensor(ctx, meta);
+            ggml_set_name(scale, name.c_str());
+            tensor->src[GGML_MAX_SRC - 1] = scale;
+            if (duplicated) { size_data += ggml_nbytes(meta); } else { ++n_created; }
+        }
+    }
+#endif
+
     if (duplicated) {
         size_data += ggml_nbytes(&t_meta);
     } else {
