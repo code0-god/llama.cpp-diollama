@@ -1,6 +1,7 @@
 #include "../residual/rmd/rmd-executor.hpp"
 #include "../../ggml-npu-common/profiling/include/npu/trace-context.hpp"
 #include "execution.hpp"
+#include "../../ggml-dio.h"
 #include "detail.hpp"
 #include "../ggml-gemmini-geometry.hpp"
 #include "../../ggml-npu-common/profiling/include/npu/log.hpp"
@@ -1529,6 +1530,7 @@ MatmulStatus accept_external_dense_completion(MatmulStripeJob & job) {
 }
 
 MatmulStatus execute_rmd_stripe(MatmulStripeJob & job) {
+    DIO_SPAN("npu.residual");
     if (job.job_mutex_ == nullptr) {
         return invalid_state("residual state unavailable");
     }
@@ -1702,6 +1704,7 @@ MatmulStatus compose_rmd_stripe(MatmulStripeJob & job) {
 }
 
 MatmulStatus finalize_stripe(MatmulStripeJob & job) {
+    DIO_SPAN("npu.stripe");
     const auto       start = Clock::now();
     MatmulStatus     merge_failure{};
     MatmulCpuSample  merge_start, merge_end, stats_start, stats_end, hash_start, hash_end;
@@ -2177,8 +2180,10 @@ void tiled_matmul(const gemmini_transport_t &transport, size_t dim_I, size_t dim
     const ggml::gemmini::tiling::Observer observer{ &state, ws_before_loops, ws_before_inner,
                                                     ws_after_inner, ws_after_fence };
     // Covers tile padding/addresses, command setup and issue, and the final drain.
+    DIO_SPAN("npu.issue");
     require_command("tiled_matmul (WS)", ggml::gemmini::tiling::run_ws(&transport, cfg, mm, tiles, &observer));
   } else if (tiled_matmul_type == CPU) {
+    DIO_SPAN("npu.compute.cpu");
     if (full_C || low_D) {
       printf("Not implemented: CPU matmul, full_C=%d, low_D=%d\n", full_C, low_D);
     }

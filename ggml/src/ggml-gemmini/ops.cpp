@@ -1,4 +1,5 @@
 #include "../ggml-npu-common/profiling/include/npu/trace-context.hpp"
+#include "stage-span.hpp"
 // ggml-gemmini.cpp
 
 #include <cstdio>
@@ -18,6 +19,7 @@
 #include <set>
 #include <tuple>
 #include "ggml-impl.h"
+#include "ggml-dio.h"
 #include "ggml-gemmini.h"
 #include "../ggml-npu-common/config/software.hpp"
 #include "ggml-backend-impl.h"
@@ -508,6 +510,7 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
         }
     }
 
+    ggml::gemmini::StageSpan prepare_inputs("npu.prepare");
     const std::uint8_t product_weight_bits = gemmini_product_weight_bits(src0->type);
     if (product_weight_bits != GGML_GEMMINI_WEIGHT_BITS) {
         ggml::npu::log::debug(layer,
@@ -728,8 +731,9 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
             log_configuration();
         return result;
     };
-
+    prepare_inputs.end();
     if (!deferred_quantization) {
+        DIO_SPAN("quant.activation");
         quantize_ok = quantize_activation();
     }
 #if GGML_GEMMINI_COMPUTE_TYPE == 0 && GGML_GEMMINI_ACTIVATION_BITS == 8
@@ -813,6 +817,7 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
     if (!deferred_quantization && run_dequant_fp_test())
         return;
 
+    ggml::gemmini::StageSpan prepare_weights("npu.prepare.weights");
     const auto weight_prepare_start = gemmini_cpu_timing_read();
     start                           = weight_prepare_start;
     const int64_t dim_k             = src0->ne[0];
@@ -918,8 +923,9 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
     end = gemmini_cpu_timing_read();
     log_outer_cpu_interval(
         args, matmul_invocation_id, "gemmini.prepare_weight", weight_prepare_start, end);
+    prepare_weights.end();
 
-
+    ggml::gemmini::StageSpan prepare_output("npu.prepare");
     start = gemmini_cpu_timing_read();
     /* ______________________________ 4. bias 텐서 처리 _________________________________ */
     std::vector<int32_t> zero_bias(J, 0);
@@ -944,10 +950,11 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
     log_outer_cpu_interval(args, matmul_invocation_id, "gemmini.output_preparation", start, end);
     if (!deferred_quantization)
         log_configuration();
-
+    prepare_output.end();
 
 
     if (pipeline_enabled) {
+        DIO_SPAN("npu.stripe");
         const auto pipeline_route = ggml::gemmini::detail::normalize_route(args);
         ggml::npu::log::debug(layer,
                                   "[matmul.pipeline] schedule=%s",
@@ -965,6 +972,7 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
 
     if (pipeline_enabled) {
         {
+            DIO_SPAN("quant.activation");
             quantize_ok = quantize_activation();
         }
         if (!quantize_ok) {
@@ -999,6 +1007,7 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
     }
 
     if (pipeline_enabled) {
+        DIO_SPAN("npu.stripe");
         const auto pipeline_status = pipeline_collector->finish();
         ggml::npu::log::debug(layer,
                                   "[matmul.pipeline] mode=live-staged status=%d message=%s",

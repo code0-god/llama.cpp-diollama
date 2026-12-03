@@ -1,4 +1,5 @@
 #include "matmul.hpp"
+#include "stage-span.hpp"
 #include "matmul/tiling.hpp"
 #include <algorithm>
 #include <cmath>
@@ -14,6 +15,7 @@ float element(const ggml_tensor & t, size_t k, size_t row, size_t i2, size_t i3)
 }
 
 float operand_scale(const ggml_tensor & t) {
+    DIO_SPAN("npu.prepare");
     double max_abs = 0.0;
     const int64_t rows = t.ne[1]*t.ne[2]*t.ne[3];  // a maximum: any split of the rows gives the same
 #if defined(GGML_GEMMINI_HAS_OPENMP)
@@ -71,18 +73,21 @@ bool mul_mat(ggml_tensor * op) {
     const auto & cfg = *gemmini_hw_config_build();
     const gemmini_flush_desc_t flush{false};
     gemmini_command_t cmd;
+    StageSpan flush_span("npu.issue");
     if (gemmini_encode_flush(&flush, &cmd) != GEMMINI_OK || gemmini_issue(transport, &cmd, nullptr) != GEMMINI_OK) { return false; }
-
+    flush_span.end();
     const float ws = operand_scale(w);
     const float xs = operand_scale(x);
+    StageSpan buffers("npu.prepare");
     std::vector<int8_t> a(I*K), b(K*J);
     std::vector<int32_t> c(I*J);
 
     const size_t r2 = x.ne[2]/w.ne[2], r3 = x.ne[3]/w.ne[3];
-
+    buffers.end();
     size_t last = SIZE_MAX;
     for (size_t h3 = 0; h3 < size_t(x.ne[3]); ++h3) {
         for (size_t h2 = 0; h2 < size_t(x.ne[2]); ++h2) {
+            StageSpan quant("npu.prepare");
             const size_t head = (h3/r3)*w.ne[2] + h2/r2;
             if (last != head) {
 #ifdef GGML_GEMMINI_HAS_OPENMP
@@ -99,7 +104,8 @@ bool mul_mat(ggml_tensor * op) {
             for (size_t i = 0; i < I; ++i) {
                 for (size_t k = 0; k < K; ++k) { a[i*K+k] = quantize(element(x,k,i,h2,h3),xs); }
             }
-
+            quant.end();
+            StageSpan issue("npu.issue");
             tiling::Matmul mm;
             mm.dim_i = I; mm.dim_j = J; mm.dim_k = K;
             mm.a = uintptr_t(a.data()); mm.b = uintptr_t(b.data()); mm.c = uintptr_t(c.data());
@@ -108,7 +114,8 @@ bool mul_mat(ggml_tensor * op) {
             mm.a_scale_bits = mm.b_scale_bits = mm.d_scale_bits = mm.acc_scale_bits = mm.config_ex_acc_scale_bits = 0x3f800000;
             auto tiles = tiling::select_ws_tiles(cfg, I, J, K, mm.act);
             if (tiling::run_ws(transport, cfg, mm, tiles) != GEMMINI_OK) { return false; }
-
+            issue.end();
+            DIO_SPAN("npu.post");
             auto * out = reinterpret_cast<float *>(static_cast<char *>(op->data) + h2*op->nb[2] + h3*op->nb[3]);
 #ifdef GGML_GEMMINI_HAS_OPENMP
 #pragma omp parallel for

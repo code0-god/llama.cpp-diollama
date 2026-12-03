@@ -10,6 +10,7 @@
 
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+#include "ggml-dio.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 
@@ -2563,7 +2564,10 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
         }
     }
 
-    return ggml_backend_sched_compute_splits(sched);
+    ggml_dio_reset();
+    enum ggml_status status = ggml_backend_sched_compute_splits(sched);
+    ggml_dio_close();
+    return status;
 }
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {

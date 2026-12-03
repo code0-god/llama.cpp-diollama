@@ -2,6 +2,7 @@
 #define _USE_MATH_DEFINES // For M_PI on MSVC
 
 #include "ggml-backend-impl.h"
+#include "ggml-dio.h"
 #include "ggml-backend.h"
 #include "traits.h"
 #include "ggml-cpu-impl.h"
@@ -3286,7 +3287,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
+        if (state->ith == 0) { ggml_dio_enter(node); }
         if (ggml_op_is_empty(node->op)) {
+            if (state->ith == 0 && ggml_dio_begin(node, node_n)) { ggml_dio_end(node); }
             // skip NOPs
             continue;
         }
@@ -3297,12 +3300,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
+        const bool span = state->ith == 0 && ggml_dio_begin(node, node_n);
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
         if (n_fused > 0) {
             node_n += n_fused;
         } else {
             ggml_compute_forward(&params, node);
         }
+        if (span) { ggml_dio_end(node); }
 
         if (state->ith == 0 && cplan->abort_callback &&
                 cplan->abort_callback(cplan->abort_callback_data)) {

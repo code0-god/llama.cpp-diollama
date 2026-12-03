@@ -4,6 +4,7 @@
 #include "ggml-cpu.h"
 #include "matmul.hpp"
 #include "ops.hpp"
+#include "../ggml-dio.h"
 #include <new>
 
 static bool ggml_backend_gemmini_device_supports_op(ggml_backend_dev_t, const ggml_tensor * node) {
@@ -14,6 +15,8 @@ static ggml_status compute(ggml_backend_t backend, ggml_cgraph * graph) {
     try {
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             auto * node = ggml_graph_node(graph, i);
+            ggml_dio_enter(node);
+            const bool span = ggml_dio_begin(node, i);
             bool ok = true;
             if (!ggml_op_is_empty(node->op)) {
                 if (ggml::gemmini::attention_node(node)) {
@@ -22,6 +25,7 @@ static ggml_status compute(ggml_backend_t backend, ggml_cgraph * graph) {
                     ggml_backend_gemmini_mul_mat(static_cast<ggml_backend_gemmini_context *>(backend->context), node);
                 }
             }
+            if (span) { ggml_dio_end(node); }
             if (!ok) { return GGML_STATUS_FAILED; }
         }
     } catch (const std::bad_alloc &) {
