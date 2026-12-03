@@ -3,7 +3,9 @@
 #include "ggml-impl.h"
 #include "ggml-cpu.h"
 #include "matmul.hpp"
+#if !defined(GGML_GEMMINI_PB) && !defined(GGML_GEMMINI_FP32)
 #include "ops.hpp"
+#endif
 #include "../ggml-dio.h"
 #include <new>
 
@@ -19,11 +21,16 @@ static ggml_status compute(ggml_backend_t backend, ggml_cgraph * graph) {
             const bool span = ggml_dio_begin(node, i);
             bool ok = true;
             if (!ggml_op_is_empty(node->op)) {
+#if defined(GGML_GEMMINI_PB) || defined(GGML_GEMMINI_FP32)
+                GGML_UNUSED(backend);
+                ok = ggml::gemmini::mul_mat(node);
+#else
                 if (ggml::gemmini::attention_node(node)) {
                     ok = ggml::gemmini::mul_mat(node);
                 } else {
                     ggml_backend_gemmini_mul_mat(static_cast<ggml_backend_gemmini_context *>(backend->context), node);
                 }
+#endif
             }
             if (span) { ggml_dio_end(node); }
             if (!ok) { return GGML_STATUS_FAILED; }
@@ -38,9 +45,14 @@ ggml_backend_t ggml_backend_gemmini_init(void) {
     static ggml_guid guid = {0x10,0xa8,0xae,0xf4,0xc0,0x1e,0x61,0x97,0x8f,0xeb,0x33,0x04,0xa1,0x33,0x51,0x2d};
     ggml_backend_i iface{};
     iface.get_name = [](ggml_backend_t) { return "GEMMINI"; };
-    iface.free = [](ggml_backend_t backend) { delete static_cast<ggml_backend_gemmini_context *>(backend->context); delete backend; };
     iface.graph_compute = compute;
+#if defined(GGML_GEMMINI_PB) || defined(GGML_GEMMINI_FP32)
+    iface.free = [](ggml_backend_t backend) { delete backend; };
+    return new ggml_backend{&guid, iface, ggml_backend_reg_dev_get(ggml_backend_gemmini_reg(), 0), nullptr};
+#else
+    iface.free = [](ggml_backend_t backend) { delete static_cast<ggml_backend_gemmini_context *>(backend->context); delete backend; };
     return new ggml_backend{&guid, iface, ggml_backend_reg_dev_get(ggml_backend_gemmini_reg(), 0), new ggml_backend_gemmini_context{}};
+#endif
 }
 
 // device interface

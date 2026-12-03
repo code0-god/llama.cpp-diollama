@@ -296,6 +296,20 @@ if (NOT _GGML_GEMMINI_EXSIA_PROFILE_SCOPE_UPPER STREQUAL "OFF" AND NOT CYCLE_DET
     message(FATAL_ERROR "GGML_GEMMINI_EXSIA_PROFILE_SCOPE requires CYCLE_DETAIL=1")
 endif()
 
+option(GGML_GEMMINI_PB "K-block INT8 matmuls, FP32 scaling (PB)" OFF)
+if(GGML_GEMMINI_PB)
+    if(NOT NPU_D EQUAL 32 OR NOT GGML_GEMMINI_BLOCK_SIZE STREQUAL "32" OR
+       NOT _GGML_GEMMINI_COMPUTE_TYPE_UPPER STREQUAL "INT" OR
+       NOT _GGML_GEMMINI_ACTIVATION_QUANT_UPPER STREQUAL "BLOCK" OR
+       NOT _GGML_GEMMINI_OPTION_UPPER STREQUAL "WS" OR GGML_GEMMINI_ENABLE_RMD OR
+       GGML_NPU_OFFLOAD_ATTENTION)
+        message(FATAL_ERROR "PB requires DIM32, INT, BLOCK32, WS, RMD off and uses its own attention path")
+    endif()
+    if(DEFINED GGML_GEMMINI_PB_WEIGHT_FORMAT AND NOT GGML_GEMMINI_PB_WEIGHT_FORMAT STREQUAL "Q8_0")
+        message(FATAL_ERROR "PB supports upstream Q8_0 only")
+    endif()
+endif()
+
 # The cache stays BOOL. Directory-scope values preserve the existing numeric
 # compile definitions, configure checks and test consumers (including subdirectories).
 foreach(_flag IN ITEMS
@@ -339,6 +353,7 @@ set(DIOLLAMA_GROUP_GGML_GEMMINI_EXSIA_LOCAL_WORKERS "Quantization")
 set(DIOLLAMA_GROUP_GGML_GEMMINI_DEQUANT_FP_TEST "Quantization")
 set(DIOLLAMA_GROUP_GGML_GEMMINI_ENABLE_RMD "Quantization")
 set(DIOLLAMA_GROUP_GGML_GEMMINI_DEFAULT_RMD_BACKEND "Quantization")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_PB "Quantization")
 
 set(DIOLLAMA_GROUP_GGML_GEMMINI_OPTION "Execution")
 set(DIOLLAMA_GROUP_GGML_GEMMINI_FULL_C "Execution")

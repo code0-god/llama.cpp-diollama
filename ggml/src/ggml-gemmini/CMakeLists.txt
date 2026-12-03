@@ -1,11 +1,19 @@
 ggml_add_backend_library(ggml-gemmini
-    ggml-gemmini.cpp matmul.cpp matmul/tiling.cpp
+    ggml-gemmini.cpp matmul/tiling.cpp
     api/encode.c api/gemmini.c api/validate.c api/counter.c api/transport/rocc.c)
 target_compile_features(ggml-gemmini PRIVATE cxx_std_17)
 target_include_directories(ggml-gemmini PRIVATE api/include ${CMAKE_CURRENT_BINARY_DIR})
 include(${CMAKE_CURRENT_SOURCE_DIR}/../../../cmake/ggml-gemmini-config.cmake)
 
+if(GGML_GEMMINI_PB)
+    target_compile_definitions(ggml-gemmini PUBLIC GGML_GEMMINI_PB=1 GGML_GEMMINI_TENSOR_ATTENTION=1)
+    target_sources(ggml-gemmini PRIVATE matmul/pb.cpp)
+    target_compile_options(ggml-gemmini PRIVATE -fno-fast-math -ffp-contract=off)
+    return()
+endif()
+
 target_sources(ggml-gemmini PRIVATE
+    matmul.cpp
     dump/dump_common.cpp
     dump/dump_tensor.cpp
     dump/scale/scale_dump_block.cpp
