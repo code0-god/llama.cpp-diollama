@@ -4460,7 +4460,8 @@ llama_context_params llama_context_default_params() {
         /*.rope_scaling_type           =*/ LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED,
         /*.pooling_type                =*/ LLAMA_POOLING_TYPE_UNSPECIFIED,
         /*.attention_type              =*/ LLAMA_ATTENTION_TYPE_UNSPECIFIED,
-#ifdef GGML_GEMMINI_TENSOR_ATTENTION
+#ifdef GGML_USE_GEMMINI
+        // Keep the same explicit QK/PV graph when switching its executor between CPU and Gemmini.
         /*.flash_attn_type             =*/ LLAMA_FLASH_ATTN_TYPE_DISABLED,
 #else
         /*.flash_attn_type             =*/ LLAMA_FLASH_ATTN_TYPE_AUTO,
