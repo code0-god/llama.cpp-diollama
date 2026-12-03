@@ -17,6 +17,7 @@ sem_t ready, done;
 void (*request)(void *);
 void * argument;
 bool started;
+bool direct;
 
 void wait(sem_t & sem) {
     while (sem_wait(&sem) != 0) {
@@ -46,11 +47,19 @@ gemmini_status_t drain(void *) { return send(nullptr, nullptr, nullptr); }
 } // namespace
 
 const gemmini_transport_t * ggml_gemmini_issuer_transport() {
+    if (direct) {
+        return ggml_gemmini_direct_transport();
+    }
     static const gemmini_transport_t transport{nullptr, send, drain};
     return &transport;
 }
 
 void ggml_gemmini_issuer_call(void (*fn)(void *), void * arg) {
+    if (direct) {
+        // Coordinator markers stay on the main thread in direct mode.
+        fn(arg);
+        return;
+    }
     if (!started) {
         std::fputs("Gemmini dedicated issuer requires linking with -Wl,--wrap=main\n", stderr);
         std::abort();
@@ -64,8 +73,14 @@ void ggml_gemmini_issuer_call(void (*fn)(void *), void * arg) {
 
 int ggml_gemmini_issuer_main(int (*entry)(int, char **, char **), int argc, char ** argv, char ** envp) {
     const int threads = omp_get_max_threads();
-    if (threads < 2 || sem_init(&ready, 0, 0) || sem_init(&done, 0, 0)) {
-        std::fputs("Gemmini dedicated issuer needs at least two harts and POSIX semaphores\n", stderr);
+    if (threads < 2 || omp_get_num_procs() < 2 || omp_get_thread_limit() < 2) {
+        direct = true;
+        omp_set_num_threads(1);
+        std::fputs("Gemmini dedicated issuer disabled: fewer than two harts/threads available; using direct RoCC\n", stderr);
+        return entry(argc, argv, envp);
+    }
+    if (sem_init(&ready, 0, 0) || sem_init(&done, 0, 0)) {
+        std::fputs("Gemmini dedicated issuer requires POSIX semaphores\n", stderr);
         return EXIT_FAILURE;
     }
     started = true;
