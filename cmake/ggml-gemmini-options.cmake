@@ -179,6 +179,8 @@ else()
 endif()
 
 option(GGML_GEMMINI_ENABLE_OPENMP "OpenMP for CPU kernels" OFF)
+option(GGML_GEMMINI_CHECK_FINITE_OUTPUT "Check output for NaN and infinity" OFF)
+option(GGML_GEMMINI_STAGE_OUTPUT "Preserve output on matmul failure" OFF)
 # Balanced Radix-256 Residual Matrix Decomposition. OFF is a residual-compensation
 # ablation only; it does not select any other compensation path.
 option(GGML_GEMMINI_ENABLE_RMD "Error compensation" ON)
@@ -394,6 +396,8 @@ set(DIOLLAMA_GROUP_GGML_GEMMINI_DEFAULT_STRIPE_JOB_CAPACITY "Execution")
 set(DIOLLAMA_GROUP_GGML_GEMMINI_ALLOW_RUNTIME_MATMUL_OVERRIDE "Execution")
 
 set(DIOLLAMA_GROUP_GGML_GEMMINI_ACT_QUANT_METRICS "Debug and profiling")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_CHECK_FINITE_OUTPUT "Debug and profiling")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_STAGE_OUTPUT "Debug and profiling")
 set(DIOLLAMA_GROUP_GGML_GEMMINI_RESIDUAL_METRICS "Debug and profiling")
 set(DIOLLAMA_GROUP_GGML_GEMMINI_SCALE_METRICS "Debug and profiling")
 set(DIOLLAMA_GROUP_GGML_GEMMINI_PRINT_TILE "Debug and profiling")

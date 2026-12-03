@@ -536,6 +536,7 @@ MatMulStatus MatMul::begin_output_transaction() {
         return MatMulStatus::invalid_arguments;
     }
 
+#if GGML_GEMMINI_STAGE_OUTPUT
     std::vector<float> staged;
     try {
         test_detail::observe_allocation_attempt();
@@ -550,6 +551,7 @@ MatMulStatus MatMul::begin_output_transaction() {
     output_col_stride_  = col_stride;
     output_stage_       = std::move(staged);
     args().f_out        = output_stage_.data();
+#endif
     return MatMulStatus::success;
 }
 
@@ -850,8 +852,10 @@ MatMulResult MatMul::run_full() {
 #endif
     const auto output_start = read_matmul_cpu_sample();
     const auto result       = [&]() -> MatMulResult {
+#if GGML_GEMMINI_CHECK_FINITE_OUTPUT || GGML_GEMMINI_STAGE_OUTPUT
         DIO_SPAN("npu.post");
-        if (!finite_output(args())) {
+#endif
+        if (GGML_GEMMINI_CHECK_FINITE_OUTPUT && !finite_output(args())) {
             discard_output_transaction();
             return {MatMulStatus::invalid_contract, MatMulCapability::unsupported};
         }
@@ -952,9 +956,9 @@ MatMulStatus MatMul::run_staged_stripe(MatMulStripe              stripe,
     }
     ggml_gemmini_args_t staged_args = owned_args_;
     staged_args.act_quant           = activation_metadata;
-    staged_args.f_out               = output_stage_.data();
-    staged_args.stride_f_out        = output_row_stride_;
-    staged_args.col_stride_f_out    = output_col_stride_;
+    staged_args.f_out               = args().f_out;
+    staged_args.stride_f_out        = args().stride_f_out;
+    staged_args.col_stride_f_out    = args().col_stride_f_out;
     const MatMulStatus status = execute_stripe(std::move(staged_args), stripe, stripe_id, true);
     if (status == MatMulStatus::success) {
         if (!has_stripes_) {
@@ -987,7 +991,7 @@ MatMulStatus MatMul::finish_stripes() {
             state_ = MatMulState::idle;
             return MatMulStatus::missing_stripes;
         }
-        if (!finite_output(args())) {
+        if (GGML_GEMMINI_CHECK_FINITE_OUTPUT && !finite_output(args())) {
             discard_output_transaction();
             state_ = MatMulState::idle;
             return MatMulStatus::invalid_contract;
