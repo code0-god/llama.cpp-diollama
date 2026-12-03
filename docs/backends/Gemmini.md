@@ -8,9 +8,11 @@ Build a static guest with the RISC-V Linux toolchain:
 BUILD_DIR=/tmp/rv-build ./build-riscv.sh static \
   -DNPU_D=32 -DNPU_SPAD_BANKS=4 -DNPU_SPAD_BANK_ROWS=4096 \
   -DNPU_ACC_BANKS=2 -DNPU_ACC_ROWS=1024 -DNPU_DMA_MAX_BYTES=64 \
-  -DGGML_GEMMINI_OFFLOAD_ATTENTION=ON -DGGML_GEMMINI_ENABLE_OPENMP=ON -DGGML_OPENMP=ON
+  -DGGML_GEMMINI_OFFLOAD_ATTENTION=ON
 ```
 
-Geometry must match the device. Optional attention offload packs QK/PV operands and uses the same INT8 WS tiler. `GGML_NPU_OFFLOAD_ATTENTION` remains an alias. With OpenMP enabled, CPU and Gemmini host loops share the thread team.
+Geometry must match the device. Optional attention offload packs QK/PV operands and uses the same INT8 WS tiler. `GGML_NPU_OFFLOAD_ATTENTION` remains an alias. By default, CPU and Gemmini host loops share an OpenMP team and `GGML_GEMMINI_DEDICATED_ISSUER` reserves hart 0 for RoCC on static RISC-V Linux builds. To disable OpenMP, set both `GGML_GEMMINI_DEDICATED_ISSUER=OFF` and `GGML_GEMMINI_ENABLE_OPENMP=OFF`.
+
+When only one hart or OpenMP thread is available at startup, the application runs on hart 0 and issues RoCC commands directly.
 
 For simulator measurements set `DIO=1` in the external `workloads/llama/build.sh` recipe, or configure `GGML_GEMMINI_DIO=ON` and `DIOLLAMA_SDK_INCLUDE` directly. Never run the instrumented RISC-V binary on hardware. The application owns ROI, step and token markers. `GGML_DIO_OPS=1` enables op spans; `GGML_GEMMINI_DIO_STRUCTURE=OFF` omits semantic part and node labels. Driver work is reported as `npu.*` and activation packing as `quant.activation`.

@@ -6,9 +6,11 @@ target_include_directories(ggml-gemmini PRIVATE api/include ${CMAKE_CURRENT_BINA
 include(${CMAKE_CURRENT_SOURCE_DIR}/../../../cmake/ggml-gemmini-config.cmake)
 
 if(GGML_GEMMINI_DEDICATED_ISSUER)
-    if(NOT (GGML_GEMMINI_ENABLE_OPENMP AND GGML_OPENMP_ENABLED AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
-            AND CMAKE_SYSTEM_PROCESSOR MATCHES "riscv" AND NOT BUILD_SHARED_LIBS))
-        message(FATAL_ERROR "Dedicated issuer requires static RISC-V Linux and shared CPU/Gemmini OpenMP")
+    if(NOT GGML_OPENMP_ENABLED)
+        message(FATAL_ERROR "GGML_GEMMINI_DEDICATED_ISSUER requires GGML_GEMMINI_ENABLE_OPENMP=ON and GGML_OPENMP=ON with a working OpenMP runtime")
+    endif()
+    if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "riscv" AND NOT BUILD_SHARED_LIBS))
+        message(FATAL_ERROR "GGML_GEMMINI_DEDICATED_ISSUER requires static RISC-V Linux")
     endif()
     target_sources(ggml-gemmini PRIVATE issuer.cpp issuer-main.cpp)
     target_compile_definitions(ggml-gemmini PRIVATE GGML_GEMMINI_DEDICATED_ISSUER)

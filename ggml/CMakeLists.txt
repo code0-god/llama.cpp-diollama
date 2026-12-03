@@ -248,7 +248,16 @@ set   (GGML_METAL_MACOSX_VERSION_MIN "" CACHE STRING
 set   (GGML_METAL_STD "" CACHE STRING       "ggml: metal standard version (-std flag)")
 set   (GGML_METAL_TARGET_OS "macos" CACHE STRING
                                             "ggml: metal -mtargetos OS name (macos, ios, xros, tvos)")
-option(GGML_OPENMP                          "ggml: use OpenMP"                                ON)
+set(GGML_OPENMP_DEFAULT ON)
+if (GGML_GEMMINI)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/ggml-gemmini-options.cmake)
+    set(GGML_OPENMP_DEFAULT ${GGML_GEMMINI_ENABLE_OPENMP})
+endif()
+option(GGML_OPENMP                          "ggml: use OpenMP"                                ${GGML_OPENMP_DEFAULT})
+if (GGML_GEMMINI AND NOT GGML_GEMMINI_ENABLE_OPENMP)
+    # Disable the shared team even if a previous configure cached GGML_OPENMP=ON.
+    set(GGML_OPENMP OFF)
+endif()
 option(GGML_OPENMP_FETCH                    "ggml: fetch LLVM OpenMP"                         OFF)
 option(GGML_RPC                             "ggml: use RPC"                                   OFF)
 option(GGML_SYCL                            "ggml: use SYCL"                                  OFF)
