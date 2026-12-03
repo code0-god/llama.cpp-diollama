@@ -52,15 +52,7 @@ bool supports(const ggml_tensor * op) {
     const auto & x = *op->src[1];
     if (x.type != GGML_TYPE_F32 || op->src[2] || op->src[3]) { return false; }
     if (attention_node(op)) { return w.type == GGML_TYPE_F32 || w.type == GGML_TYPE_F16; }
-    if (!ggml_is_matrix(&w) || !ggml_is_contiguous(&w) || !ggml_is_contiguous(&x)) { return false; }
-    if (w.type == GGML_TYPE_I8) { return GGML_GEMMINI_WEIGHT_BITS == 8 && w.src[GGML_MAX_SRC - 1] && TRANSPOSE_B; }
-    if (w.type == GGML_TYPE_Q4_0 || w.type == GGML_TYPE_Q8_0) {
-        if (GGML_GEMMINI_ACTIVATION_QUANT == 3 && GGML_GEMMINI_COMPUTE_TYPE == 0) {
-            return GEMMINI_CPU_PATH && GGML_GEMMINI_WEIGHT_BITS == (w.type == GGML_TYPE_Q4_0 ? 4 : 8);
-        }
-        return true;
-    }
-    return GGML_GEMMINI_COMPUTE_TYPE == 1 && (w.type == GGML_TYPE_F16 || w.type == GGML_TYPE_F32);
+    return w.type == GGML_TYPE_I8 && ggml_is_matrix(&w) && ggml_is_contiguous(&w) && w.src[GGML_MAX_SRC - 1];
 }
 
 bool mul_mat(ggml_tensor * op) {
@@ -68,7 +60,7 @@ bool mul_mat(ggml_tensor * op) {
     const auto & w = *op->src[0];
     const auto & x = *op->src[1];
     const size_t I = x.ne[1], J = w.ne[1], K = w.ne[0];
-    GGML_ASSERT(attention_node(op));
+    const bool packed = attention_node(op);
     const auto * transport = gemmini_rocc_transport();
     const auto & cfg = *gemmini_hw_config_build();
     const gemmini_flush_desc_t flush{false};
@@ -76,10 +68,10 @@ bool mul_mat(ggml_tensor * op) {
     StageSpan flush_span("npu.issue");
     if (gemmini_encode_flush(&flush, &cmd) != GEMMINI_OK || gemmini_issue(transport, &cmd, nullptr) != GEMMINI_OK) { return false; }
     flush_span.end();
-    const float ws = operand_scale(w);
+    const float ws = packed ? operand_scale(w) : *static_cast<const float *>(w.src[GGML_MAX_SRC-1]->data);
     const float xs = operand_scale(x);
     StageSpan buffers("npu.prepare");
-    std::vector<int8_t> a(I*K), b(K*J);
+    std::vector<int8_t> a(I*K), b(packed ? K*J : 0);
     std::vector<int32_t> c(I*J);
 
     const size_t r2 = x.ne[2]/w.ne[2], r3 = x.ne[3]/w.ne[3];
@@ -87,9 +79,9 @@ bool mul_mat(ggml_tensor * op) {
     size_t last = SIZE_MAX;
     for (size_t h3 = 0; h3 < size_t(x.ne[3]); ++h3) {
         for (size_t h2 = 0; h2 < size_t(x.ne[2]); ++h2) {
-            StageSpan quant("npu.prepare");
+            StageSpan weights("npu.prepare.weights");
             const size_t head = (h3/r3)*w.ne[2] + h2/r2;
-            if (last != head) {
+            if (packed && last != head) {
 #ifdef GGML_GEMMINI_HAS_OPENMP
 #pragma omp parallel for
 #endif
@@ -98,6 +90,8 @@ bool mul_mat(ggml_tensor * op) {
                 }
                 last = head;
             }
+            weights.end();
+            StageSpan quant("quant.activation");
 #ifdef GGML_GEMMINI_HAS_OPENMP
 #pragma omp parallel for
 #endif
@@ -108,8 +102,9 @@ bool mul_mat(ggml_tensor * op) {
             StageSpan issue("npu.issue");
             tiling::Matmul mm;
             mm.dim_i = I; mm.dim_j = J; mm.dim_k = K;
-            mm.a = uintptr_t(a.data()); mm.b = uintptr_t(b.data()); mm.c = uintptr_t(c.data());
-            mm.stride_a = K; mm.stride_b = J; mm.stride_c = J;
+            mm.a = uintptr_t(a.data()); mm.b = uintptr_t(packed ? b.data() : w.data); mm.c = uintptr_t(c.data());
+            mm.stride_a = K; mm.stride_b = packed ? J : K; mm.stride_c = J;
+            mm.b_transpose = !packed;
             mm.full_c = true;
             mm.a_scale_bits = mm.b_scale_bits = mm.d_scale_bits = mm.acc_scale_bits = mm.config_ex_acc_scale_bits = 0x3f800000;
             auto tiles = tiling::select_ws_tiles(cfg, I, J, K, mm.act);
@@ -122,7 +117,7 @@ bool mul_mat(ggml_tensor * op) {
 #endif
             for (size_t i = 0; i < I; ++i) {
                 for (size_t j = 0; j < J; ++j) {
-                    out[i*J+j] = float(c[i*J+j]) * (ws*xs);
+                    out[i*J+j] = packed ? float(c[i*J+j]) * (ws*xs) : float(double(c[i*J+j])*ws*xs);
                 }
             }
         }

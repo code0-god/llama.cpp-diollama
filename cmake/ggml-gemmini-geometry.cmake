@@ -10,6 +10,3 @@ foreach(p NPU_D NPU_SPAD_BANKS NPU_SPAD_BANK_ROWS NPU_ACC_BANKS NPU_ACC_ROWS NPU
     endif()
 endforeach()
 configure_file(api/npu_config.h.in npu_config.h @ONLY)
-
-set(GGML_GEMMINI_DIM ${NPU_D} CACHE STRING "Array dimension" FORCE)
-configure_file(../ggml-npu-common/config/gemmini_params.h.in gemmini_params.h @ONLY)
