@@ -15,14 +15,14 @@ float element(const ggml_tensor & t, size_t k, size_t row, size_t i2, size_t i3)
 }
 
 float operand_scale(const ggml_tensor & t) {
-    DIO_SPAN("npu.prepare");
+    DIO_SPAN("quant.scale");
     double max_abs = 0.0;
     const int64_t rows = t.ne[1]*t.ne[2]*t.ne[3];  // a maximum: any split of the rows gives the same
 #if defined(GGML_GEMMINI_HAS_OPENMP)
 #pragma omp parallel reduction(max : max_abs)
     {
 #if DIO_EVENTS
-        DIO_SPAN(DIO_TEAM_NAME("npu.prepare"));
+        DIO_SPAN(DIO_TEAM_NAME("quant.scale"));
 #endif
 #pragma omp for nowait
 #endif
@@ -73,12 +73,12 @@ bool mul_mat(ggml_tensor * op) {
     const auto & cfg = *gemmini_hw_config_build();
     const gemmini_flush_desc_t flush{false};
     gemmini_command_t cmd;
-    StageSpan flush_span(submit_span);
+    StageSpan flush_span("npu.flush");
     if (gemmini_encode_flush(&flush, &cmd) != GEMMINI_OK || gemmini_issue(transport, &cmd, nullptr) != GEMMINI_OK) { return false; }
     flush_span.end();
     const float ws = packed ? operand_scale(w) : *static_cast<const float *>(w.src[GGML_MAX_SRC-1]->data);
     const float xs = operand_scale(x);
-    StageSpan buffers("npu.prepare");
+    StageSpan buffers("npu.alloc");
     std::vector<int8_t> a(I*K), b(packed ? K*J : 0);
     std::vector<int32_t> c(I*J);
 
@@ -87,14 +87,14 @@ bool mul_mat(ggml_tensor * op) {
     size_t last = SIZE_MAX;
     for (size_t h3 = 0; h3 < size_t(x.ne[3]); ++h3) {
         for (size_t h2 = 0; h2 < size_t(x.ne[2]); ++h2) {
-            StageSpan weights("npu.prepare.weights");
+            StageSpan weights("quant.weights");
             const size_t head = (h3/r3)*w.ne[2] + h2/r2;
             if (packed && last != head) {
 #ifdef GGML_GEMMINI_HAS_OPENMP
 #pragma omp parallel
                 {
 #if DIO_EVENTS
-                    DIO_SPAN(DIO_TEAM_NAME("npu.prepare.weights"));
+                    DIO_SPAN(DIO_TEAM_NAME("quant.weights"));
 #endif
 #pragma omp for nowait
 #endif
@@ -134,13 +134,13 @@ bool mul_mat(ggml_tensor * op) {
             auto tiles = tiling::select_ws_tiles(cfg, I, J, K, mm.act);
             if (tiling::run_ws(transport, cfg, mm, tiles) != GEMMINI_OK) { return false; }
             issue.end();
-            DIO_SPAN("npu.post");
+            DIO_SPAN("npu.dequant");
             auto * out = reinterpret_cast<float *>(static_cast<char *>(op->data) + h2*op->nb[2] + h3*op->nb[3]);
 #ifdef GGML_GEMMINI_HAS_OPENMP
 #pragma omp parallel
             {
 #if DIO_EVENTS
-                DIO_SPAN(DIO_TEAM_NAME("npu.post"));
+                DIO_SPAN(DIO_TEAM_NAME("npu.dequant"));
 #endif
 #pragma omp for nowait
 #endif
