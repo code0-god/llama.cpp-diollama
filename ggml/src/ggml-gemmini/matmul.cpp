@@ -19,13 +19,21 @@ float operand_scale(const ggml_tensor & t) {
     double max_abs = 0.0;
     const int64_t rows = t.ne[1]*t.ne[2]*t.ne[3];  // a maximum: any split of the rows gives the same
 #if defined(GGML_GEMMINI_HAS_OPENMP)
-#pragma omp parallel for reduction(max : max_abs)
+#pragma omp parallel reduction(max : max_abs)
+    {
+#if DIO_EVENTS
+        DIO_SPAN(DIO_TEAM_NAME("npu.prepare"));
 #endif
-    for (int64_t r = 0; r < rows; ++r)
-        for (int64_t k = 0; k < t.ne[0]; ++k) {
-            const float x = element(t, k, r % t.ne[1], (r / t.ne[1]) % t.ne[2], r / (t.ne[1]*t.ne[2]));
-            if (std::isfinite(x)) max_abs = std::max(max_abs, std::fabs(double(x)));
-        }
+#pragma omp for nowait
+#endif
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t k = 0; k < t.ne[0]; ++k) {
+                const float x = element(t, k, r % t.ne[1], (r / t.ne[1]) % t.ne[2], r / (t.ne[1]*t.ne[2]));
+                if (std::isfinite(x)) max_abs = std::max(max_abs, std::fabs(double(x)));
+            }
+#if defined(GGML_GEMMINI_HAS_OPENMP)
+    }
+#endif
     return max_abs == 0.0 ? 1.0f : float(max_abs / 127.0);
 }
 
@@ -83,21 +91,37 @@ bool mul_mat(ggml_tensor * op) {
             const size_t head = (h3/r3)*w.ne[2] + h2/r2;
             if (packed && last != head) {
 #ifdef GGML_GEMMINI_HAS_OPENMP
-#pragma omp parallel for
+#pragma omp parallel
+                {
+#if DIO_EVENTS
+                    DIO_SPAN(DIO_TEAM_NAME("npu.prepare.weights"));
 #endif
-                for (size_t k = 0; k < K; ++k) {
-                    for (size_t j = 0; j < J; ++j) { b[k*J+j] = quantize(element(w,k,j,h2/r2,h3/r3),ws); }
+#pragma omp for nowait
+#endif
+                    for (size_t k = 0; k < K; ++k) {
+                        for (size_t j = 0; j < J; ++j) { b[k*J+j] = quantize(element(w,k,j,h2/r2,h3/r3),ws); }
+                    }
+#ifdef GGML_GEMMINI_HAS_OPENMP
                 }
+#endif
                 last = head;
             }
             weights.end();
             StageSpan quant("quant.activation");
 #ifdef GGML_GEMMINI_HAS_OPENMP
-#pragma omp parallel for
+#pragma omp parallel
+            {
+#if DIO_EVENTS
+                DIO_SPAN(DIO_TEAM_NAME("quant.activation"));
 #endif
-            for (size_t i = 0; i < I; ++i) {
-                for (size_t k = 0; k < K; ++k) { a[i*K+k] = quantize(element(x,k,i,h2,h3),xs); }
+#pragma omp for nowait
+#endif
+                for (size_t i = 0; i < I; ++i) {
+                    for (size_t k = 0; k < K; ++k) { a[i*K+k] = quantize(element(x,k,i,h2,h3),xs); }
+                }
+#ifdef GGML_GEMMINI_HAS_OPENMP
             }
+#endif
             quant.end();
             StageSpan issue(submit_span);
             tiling::Matmul mm;
@@ -113,13 +137,21 @@ bool mul_mat(ggml_tensor * op) {
             DIO_SPAN("npu.post");
             auto * out = reinterpret_cast<float *>(static_cast<char *>(op->data) + h2*op->nb[2] + h3*op->nb[3]);
 #ifdef GGML_GEMMINI_HAS_OPENMP
-#pragma omp parallel for
+#pragma omp parallel
+            {
+#if DIO_EVENTS
+                DIO_SPAN(DIO_TEAM_NAME("npu.post"));
 #endif
-            for (size_t i = 0; i < I; ++i) {
-                for (size_t j = 0; j < J; ++j) {
-                    out[i*J+j] = packed ? float(c[i*J+j]) * (ws*xs) : float(double(c[i*J+j])*ws*xs);
+#pragma omp for nowait
+#endif
+                for (size_t i = 0; i < I; ++i) {
+                    for (size_t j = 0; j < J; ++j) {
+                        out[i*J+j] = packed ? float(c[i*J+j]) * (ws*xs) : float(double(c[i*J+j])*ws*xs);
+                    }
                 }
+#ifdef GGML_GEMMINI_HAS_OPENMP
             }
+#endif
         }
     }
     return true;
