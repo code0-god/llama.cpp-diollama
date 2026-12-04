@@ -87,9 +87,9 @@ bool mul_mat(ggml_tensor * op) {
     size_t last = SIZE_MAX;
     for (size_t h3 = 0; h3 < size_t(x.ne[3]); ++h3) {
         for (size_t h2 = 0; h2 < size_t(x.ne[2]); ++h2) {
-            StageSpan weights("quant.weights");
             const size_t head = (h3/r3)*w.ne[2] + h2/r2;
             if (packed && last != head) {
+                DIO_SPAN("quant.weights");
 #ifdef GGML_GEMMINI_HAS_OPENMP
 #pragma omp parallel
                 {
@@ -106,7 +106,6 @@ bool mul_mat(ggml_tensor * op) {
 #endif
                 last = head;
             }
-            weights.end();
             StageSpan quant("quant.activation");
 #ifdef GGML_GEMMINI_HAS_OPENMP
 #pragma omp parallel
