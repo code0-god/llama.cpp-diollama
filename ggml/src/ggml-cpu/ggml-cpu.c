@@ -42,6 +42,8 @@
 
 #ifdef GGML_USE_OPENMP
 #include <omp.h>
+#elif defined(GGML_GEMMINI_DEDICATED_ISSUER)
+extern int ggml_gemmini_issuer_host_threads(void);
 #endif
 
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
@@ -2977,7 +2979,11 @@ struct ggml_cplan ggml_graph_plan(
         n_threads = threadpool ? threadpool->n_threads : GGML_DEFAULT_N_THREADS;
     }
 #ifdef GGML_GEMMINI_DEDICATED_ISSUER
+#ifdef GGML_USE_OPENMP
     n_threads = MIN(n_threads, omp_get_max_threads());
+#else
+    n_threads = MIN(n_threads, ggml_gemmini_issuer_host_threads());
+#endif
 #endif
 
 #if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
@@ -3481,6 +3487,11 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
                struct ggml_cgraph * cgraph,
                 struct ggml_cplan * cplan) {
 
+#if defined(GGML_GEMMINI_DEDICATED_ISSUER) && !defined(GGML_USE_OPENMP)
+    struct ggml_threadpool_params capped = *tpp;
+    capped.n_threads = MIN(capped.n_threads, ggml_gemmini_issuer_host_threads());
+    tpp = &capped;
+#endif
     struct ggml_threadpool * threadpool =
         ggml_aligned_malloc(sizeof(struct ggml_threadpool));
     {

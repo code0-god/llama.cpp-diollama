@@ -5,7 +5,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#ifdef GGML_GEMMINI_HAS_OPENMP
 #include <omp.h>
+#else
+#include <sched.h>
+#endif
 #include <semaphore.h>
 #include <thread>
 
@@ -18,6 +22,9 @@ void (*request)(void *);
 void * argument;
 bool started;
 bool direct;
+#ifndef GGML_GEMMINI_HAS_OPENMP
+int host_threads = 1;
+#endif
 
 void wait(sem_t & sem) {
     while (sem_wait(&sem) != 0) {
@@ -71,14 +78,30 @@ void ggml_gemmini_issuer_call(void (*fn)(void *), void * arg) {
     wait(done);
 }
 
+#ifndef GGML_GEMMINI_HAS_OPENMP
+extern "C" int ggml_gemmini_issuer_host_threads(void) {
+    return host_threads;
+}
+#endif
+
 int ggml_gemmini_issuer_main(int (*entry)(int, char **, char **), int argc, char ** argv, char ** envp) {
+#ifdef GGML_GEMMINI_HAS_OPENMP
     const int threads = omp_get_max_threads();
     if (threads < 2 || omp_get_num_procs() < 2 || omp_get_thread_limit() < 2) {
-        direct = true;
         omp_set_num_threads(1);
+#else
+    cpu_set_t cpus;
+    CPU_ZERO(&cpus);
+    const int threads = sched_getaffinity(0, sizeof(cpus), &cpus) == 0 ? CPU_COUNT(&cpus) : 1;
+    if (threads < 2) {
+#endif
+        direct = true;
         std::fputs("Gemmini dedicated issuer disabled: fewer than two harts/threads available; using direct RoCC\n", stderr);
         return entry(argc, argv, envp);
     }
+#ifndef GGML_GEMMINI_HAS_OPENMP
+    host_threads = threads - 1;
+#endif
     if (sem_init(&ready, 0, 0) || sem_init(&done, 0, 0)) {
         std::fputs("Gemmini dedicated issuer requires POSIX semaphores\n", stderr);
         return EXIT_FAILURE;
@@ -86,7 +109,9 @@ int ggml_gemmini_issuer_main(int (*entry)(int, char **, char **), int argc, char
     started = true;
     int result;
     std::thread host([&] {
+#ifdef GGML_GEMMINI_HAS_OPENMP
         omp_set_num_threads(threads - 1);
+#endif
         result = entry(argc, argv, envp);
         ggml_gemmini_issuer_call(nullptr, nullptr);
     });

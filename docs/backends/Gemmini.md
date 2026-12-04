@@ -11,7 +11,7 @@ BUILD_DIR=/tmp/rv-build ./build-riscv.sh static \
   -DGGML_GEMMINI_OFFLOAD_ATTENTION=ON
 ```
 
-Geometry must match the device. Optional attention offload packs QK/PV operands and uses the same INT8 WS tiler. `GGML_NPU_OFFLOAD_ATTENTION` remains an alias. By default, CPU and Gemmini host loops share an OpenMP team and `GGML_GEMMINI_DEDICATED_ISSUER` reserves hart 0 for RoCC on static RISC-V Linux builds. To disable OpenMP, set both `GGML_GEMMINI_DEDICATED_ISSUER=OFF` and `GGML_GEMMINI_ENABLE_OPENMP=OFF`.
+Geometry must match the device. Optional attention offload packs QK/PV operands and uses the same INT8 WS tiler. `GGML_NPU_OFFLOAD_ATTENTION` remains an alias. By default, CPU and Gemmini host loops share an OpenMP team and `GGML_GEMMINI_DEDICATED_ISSUER` reserves hart 0 for RoCC on static RISC-V Linux builds. Set `GGML_GEMMINI_ENABLE_OPENMP=OFF` or `GGML_OPENMP=OFF` to run the Gemmini host loops serially. With the dedicated issuer enabled and OpenMP off, the ggml CPU pool uses at most the remaining harts.
 
 When only one hart or OpenMP thread is available at startup, the application runs on hart 0 and issues RoCC commands directly.
 
