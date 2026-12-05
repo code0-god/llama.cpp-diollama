@@ -41,6 +41,7 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q1_0:      name = LLAMA_FTYPE_PREFIX "Q1_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q2_0:      name = LLAMA_FTYPE_PREFIX "Q2_0"; break;
         case LLAMA_FTYPE_MOSTLY_F8_E4M3:   name = LLAMA_FTYPE_PREFIX "F8_E4M3"; break;
+        case LLAMA_FTYPE_MOSTLY_Q8_T:      name = LLAMA_FTYPE_PREFIX "Q8_T"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_0:      name = LLAMA_FTYPE_PREFIX "Q4_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_1:      name = LLAMA_FTYPE_PREFIX "Q4_1"; break;
         case LLAMA_FTYPE_MOSTLY_Q5_0:      name = LLAMA_FTYPE_PREFIX "Q5_0"; break;
@@ -867,6 +868,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_Q1_0:    ftype = LLAMA_FTYPE_MOSTLY_Q1_0;    break;
             case GGML_TYPE_Q2_0:    ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
             case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
+            case GGML_TYPE_Q8_T:    ftype = LLAMA_FTYPE_MOSTLY_Q8_T;    break;
             default:
                 {
                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
@@ -1537,21 +1539,6 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     struct ggml_tensor * tensor = ggml_dup_tensor(ctx, &t_meta);
     ggml_set_name(tensor, ggml_get_name(&t_meta));
-
-#ifdef GGML_USE_GEMMINI
-    if (tensor->type == GGML_TYPE_I8) {
-        const std::string name = tn.str() + ".scale";
-        if (const ggml_tensor * meta = get_tensor_meta(name.c_str())) {
-            if (meta->type != GGML_TYPE_F32 || !ggml_is_scalar(meta)) {
-                throw std::runtime_error(format("invalid I8 scale: %s", name.c_str()));
-            }
-            ggml_tensor * scale = ggml_dup_tensor(ctx, meta);
-            ggml_set_name(scale, name.c_str());
-            tensor->src[GGML_MAX_SRC - 1] = scale;
-            if (duplicated) { size_data += ggml_nbytes(meta); } else { ++n_created; }
-        }
-    }
-#endif
 
     if (duplicated) {
         size_data += ggml_nbytes(&t_meta);

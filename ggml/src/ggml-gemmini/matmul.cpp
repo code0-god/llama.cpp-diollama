@@ -58,9 +58,12 @@ bool supports(const ggml_tensor * op) {
     if (op->op != GGML_OP_MUL_MAT || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) { return false; }
     const auto & w = *op->src[0];
     const auto & x = *op->src[1];
-    if (x.type != GGML_TYPE_F32 || op->src[2] || op->src[3]) { return false; }
-    if (attention_node(op)) { return w.type == GGML_TYPE_F32 || w.type == GGML_TYPE_F16; }
-    return w.type == GGML_TYPE_I8 && ggml_is_matrix(&w) && ggml_is_contiguous(&w) && w.src[GGML_MAX_SRC - 1];
+    const ggml_tensor * scale = op->src[2];  // the weight's scale, from ggml_mul_mat_ext
+    if (x.type != GGML_TYPE_F32 || op->src[3]) { return false; }
+    if (attention_node(op)) { return !scale && (w.type == GGML_TYPE_F32 || w.type == GGML_TYPE_F16); }
+    // Q8_T: the int8 weight is the array's operand as it is, its one scale applied to the result.
+    return w.type == GGML_TYPE_Q8_T && ggml_is_matrix(&w) && ggml_is_contiguous(&w) &&
+           scale && scale->type == GGML_TYPE_F32 && ggml_is_scalar(scale);
 }
 
 bool mul_mat(ggml_tensor * op) {
@@ -76,7 +79,7 @@ bool mul_mat(ggml_tensor * op) {
     StageSpan flush_span("npu.flush");
     if (gemmini_encode_flush(&flush, &cmd) != GEMMINI_OK || gemmini_issue(transport, &cmd, nullptr) != GEMMINI_OK) { return false; }
     flush_span.end();
-    const float ws = packed ? operand_scale(w) : *static_cast<const float *>(w.src[GGML_MAX_SRC-1]->data);
+    const float ws = packed ? operand_scale(w) : *static_cast<const float *>(op->src[2]->data);
     const float xs = operand_scale(x);
     StageSpan buffers("npu.alloc");
     std::vector<int8_t> a(I*K), b(packed ? K*J : 0);

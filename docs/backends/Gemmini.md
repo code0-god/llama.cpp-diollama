@@ -1,6 +1,6 @@
 # Gemmini / DioLlama
 
-The backend runs INT8 weight-stationary matmul with per-tensor activation scales. Linear weights are GGUF I8 matrices with an F32 scalar named `<weight-name>.scale`. The CPU embedding lookup applies the same sidecar. `tools/quantize/per_tensor_i8.py` creates this layout. The backend does not introduce GGUF tensor types.
+The backend runs INT8 weight-stationary matmul with per-tensor activation scales. Linear weights are Q8_T (`GGML_TYPE_Q8_T`, id 64, DioLlama's own): int8 values and one F32 scale per tensor, the scalar tensor `<base>.scale` (as upstream names the scales of F8_E4M3 and NVFP4), which the model loader hands to the matmul through `ggml_mul_mat_ext` (`src[2]`). `llama-quantize <in> <out> Q8_T` creates it from F16, BF16 or F32: every plain matmul weight becomes Q8_T, an embedding or an expert takes Q8_0, and `--tensor-type <name>=q8_t` selects tensors one by one. The CPU backend runs Q8_T too, so a Q8_T model needs no NPU.
 
 Build a static guest with the RISC-V Linux toolchain:
 

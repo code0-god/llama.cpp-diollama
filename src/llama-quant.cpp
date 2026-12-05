@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -147,6 +148,33 @@ static tensor_category tensor_get_category(const std::string & tensor_name) {
 static bool tensor_is_expert(const std::string & tensor_name) {
     return tensor_name.find("_exps.")   != std::string::npos ||
            tensor_name.find("_chexps.") != std::string::npos;
+}
+
+// Q8_T (DioLlama): a matmul weight's int8 values and one F32 scale for the whole tensor, the scale a
+// tensor `<base>.scale` beside it, which the model loader hands to the matmul (w_scales,
+// ggml_mul_mat_ext). Only a 2D weight of a plain matmul can take it: an embedding is read by
+// get_rows, which takes no scale, and an expert by mul_mat_id.
+static bool tensor_takes_q8_t(const tensor_category cat, const std::string & name, const ggml_tensor * tensor) {
+    switch (cat) {
+        case TENSOR_CATEGORY_TOKEN_EMBD:
+        case TENSOR_CATEGORY_OTHER:
+            return false;
+        default:
+            return ggml_n_dims(tensor) == 2 && !tensor_is_expert(name);
+    }
+}
+
+// the name of a Q8_T weight's scale tensor, as the model loader looks it up (LLM_TN, suffix "scale")
+static std::string q8_t_scale_name(const std::string & weight_name) {
+    static const std::string suffix = ".weight";
+    const bool named = weight_name.size() > suffix.size() &&
+        weight_name.compare(weight_name.size() - suffix.size(), suffix.size(), suffix) == 0;
+    return (named ? weight_name.substr(0, weight_name.size() - suffix.size()) : weight_name) + ".scale";
+}
+
+// Q8_T's scale: the largest finite magnitude over 127, 1 for a tensor of zeros
+static float q8_t_scale(const float max_abs) {
+    return max_abs > 0.0f ? (float) ((double) max_abs / 127.0) : 1.0f;
 }
 
 // check if category is for attention-v-like tensors (more sensitive to quantization)
@@ -801,8 +829,11 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
 
     ggml_type new_type = default_type;
 
+    // Q8_T is not ggml_is_quantized (its scale is a separate tensor) and has no mixture rules
+    const bool q8_t = default_type == GGML_TYPE_Q8_T;
+
     // get more optimal quantization type based on the tensor shape, layer, etc.
-    if (ggml_is_quantized(default_type)) {
+    if (ggml_is_quantized(default_type) || q8_t) {
         // if the user provided tensor types, use those
         const ggml_type manual_type = tensor_type_override_for(qs, tensor->name);
         const bool manual = manual_type != GGML_TYPE_COUNT;
@@ -813,7 +844,7 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
         }
 
         // otherwise, use the standard logic
-        if (!manual && !params->pure) { new_type = llama_tensor_get_type_impl(qs, new_type, tensor, params->ftype, tm.category); }
+        if (!manual && !params->pure && !q8_t) { new_type = llama_tensor_get_type_impl(qs, new_type, tensor, params->ftype, tm.category); }
 
         // if incompatible tensor shape, fallback to a compatible type
         new_type = tensor_type_fallback(qs, tensor, new_type);
@@ -3160,6 +3191,7 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q5_0: return GGML_TYPE_Q5_0;
         case LLAMA_FTYPE_MOSTLY_Q5_1: return GGML_TYPE_Q5_1;
         case LLAMA_FTYPE_MOSTLY_Q8_0: return GGML_TYPE_Q8_0;
+        case LLAMA_FTYPE_MOSTLY_Q8_T: return GGML_TYPE_Q8_T;
         case LLAMA_FTYPE_MOSTLY_F16:  return GGML_TYPE_F16;
         case LLAMA_FTYPE_MOSTLY_BF16: return GGML_TYPE_BF16;
         case LLAMA_FTYPE_ALL_F32:     return GGML_TYPE_F32;
@@ -3422,7 +3454,19 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 __func__, metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type));
         }
 
-        if (metadata[i].target_type != tensor->type && ggml_needs_scale(metadata[i].target_type)) {
+        if (metadata[i].target_type == GGML_TYPE_Q8_T && tensor->type != GGML_TYPE_Q8_T &&
+                !tensor_takes_q8_t(metadata[i].category, metadata[i].name, tensor)) {
+            metadata[i].target_type = tensor_type_fallback(qs, tensor, GGML_TYPE_Q8_0);
+            LLAMA_LOG_INFO("%s: %s takes no Q8_T scale (not a plain matmul weight) - converting to %s\n",
+                __func__, metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type));
+        }
+
+        if (tensor->type == GGML_TYPE_Q8_T && metadata[i].target_type != GGML_TYPE_Q8_T) {
+            throw std::runtime_error(format("cannot requantize %s from Q8_T: its scale is a separate tensor; quantize from F16, BF16 or F32",
+                metadata[i].name.c_str()));
+        }
+
+        if (metadata[i].target_type != tensor->type && ggml_needs_scale(metadata[i].target_type) && metadata[i].target_type != GGML_TYPE_Q8_T) {
             throw std::runtime_error(format("cannot quantize %s to %s: this type needs a weight scale that llama-quantize does not compute",
                 metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type)));
         }
@@ -3596,6 +3640,27 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         ::zeros(fout, meta_size);
     };
 
+    // Q8_T weights quantized here get a scale tensor each: registered now, so the header holds them,
+    // and written after every weight, in this order, once their values are known.
+    std::vector<size_t> q8_t_weights;
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        if (metadata[i].target_type == GGML_TYPE_Q8_T && tensors[i]->tensor->type != GGML_TYPE_Q8_T) { q8_t_weights.push_back(i); }
+    }
+    ggml_context_ptr ctx_q8_t_scales;
+    std::unordered_map<size_t, float> q8_t_scales;
+    if (!q8_t_weights.empty()) {
+        if (params->keep_split) {
+            throw std::runtime_error("Q8_T writes a scale tensor per weight, which --keep-split does not place; quantize without it");
+        }
+        const ggml_init_params scale_params = { q8_t_weights.size()*ggml_tensor_overhead(), nullptr, /*.no_alloc =*/ true };
+        ctx_q8_t_scales.reset(ggml_init(scale_params));
+        for (const size_t i : q8_t_weights) {
+            ggml_tensor * scale = ggml_new_tensor_1d(ctx_q8_t_scales.get(), GGML_TYPE_F32, 1);
+            ggml_set_name(scale, q8_t_scale_name(metadata[i].name).c_str());
+            gguf_add_tensor(ctx_outs[0].get(), scale);
+        }
+    }
+
     // no output file for --dry-run
     if (!params->dry_run) { new_ofstream(0); }
 
@@ -3711,6 +3776,28 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 static constexpr int64_t min_chunk_size = 32 * 512;
                 const int64_t chunk_size = (n_per_row >= min_chunk_size ? n_per_row : n_per_row * ((min_chunk_size + n_per_row - 1)/n_per_row));
 
+                // Q8_T: the whole tensor's scale first, from its largest magnitude, then the values over it
+                float q8_t_scale_of = 0.0f;
+                if (new_type == GGML_TYPE_Q8_T) {
+                    float max_abs = 0.0f;
+                    for (int64_t ir = 0; ir < nrows_total; ir += nrows_slab) {
+                        const int64_t nelements_cur = std::min(nrows_slab, nrows_total - ir) * n_per_row;
+                        const void * src = load_range(ir*row_size_src, (nelements_cur/n_per_row)*row_size_src);
+                        const float * values = (const float *) src;
+                        if (tensor->type != GGML_TYPE_F32) {
+                            if (f32_conv_buf.size() < (size_t) nelements_cur) { f32_conv_buf.resize(nelements_cur); }
+                            llama_tensor_dequantize_impl(tensor->type, src, (float *) f32_conv_buf.data(), workers, nelements_cur, nthread);
+                            values = (const float *) f32_conv_buf.data();
+                        }
+                        for (int64_t k = 0; k < nelements_cur; ++k) {
+                            if (std::isfinite(values[k])) { max_abs = std::max(max_abs, std::fabs(values[k])); }
+                        }
+                    }
+                    q8_t_scales[i] = q8_t_scale(max_abs);
+                    q8_t_scale_of = q8_t_scales[i];
+                }
+                std::vector<float> q8_t_buf;
+
                 // process rows across all experts in one pass to keep all threads busy
                 new_size = 0;
                 for (int64_t ir = 0; ir < nrows_total; ir += nrows_slab) {
@@ -3728,6 +3815,12 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                         }
                         llama_tensor_dequantize_impl(tensor->type, src, (float *) f32_conv_buf.data(), workers, nelements_cur, nthread);
                         f32_data = (const float *) f32_conv_buf.data();
+                    }
+
+                    if (new_type == GGML_TYPE_Q8_T) {
+                        q8_t_buf.resize(nelements_cur);
+                        for (int64_t k = 0; k < nelements_cur; ++k) { q8_t_buf[k] = f32_data[k] / q8_t_scale_of; }
+                        f32_data = q8_t_buf.data();
                     }
 
                     if (work.size() < nrows_cur*row_size_dst) {
@@ -3759,7 +3852,15 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         }
     }
 
-    if (!params->dry_run) { close_ofstream(); }
+    if (!params->dry_run) {
+        for (const size_t i : q8_t_weights) {
+            const float scale = q8_t_scales.at(i);
+            fout.write((const char *) &scale, sizeof(scale));
+            zeros(fout, GGML_PAD(sizeof(scale), align) - sizeof(scale));
+            total_size_new += sizeof(scale);
+        }
+        close_ofstream();
+    }
 
     LLAMA_LOG_INFO("%s: model size  = %8.2f MiB (%7.4f BPW)\n", __func__, total_size_org/1024.0/1024.0, total_size_org*8.0/ml.n_elements);
     LLAMA_LOG_INFO("%s: quant size  = %8.2f MiB (%7.4f BPW)\n", __func__, total_size_new/1024.0/1024.0, total_size_new*8.0/ml.n_elements);
