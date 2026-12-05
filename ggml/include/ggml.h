@@ -260,7 +260,10 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        // DioLlama: per-tensor symmetric INT8, an int8 per element and one F32 scale per tensor
+        // (ggml_needs_scale). Its id stands apart from upstream's, which ends at 43; 44-63 are reserved.
+        GGML_TYPE_Q8_T    = 64,
+        GGML_TYPE_COUNT   = 65,
     };
 
     // [TAG_GGML_PREC]
@@ -317,6 +320,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q8_T    = 64, // DioLlama: except 1d tensors
     };
 
     // available tensor operations:

@@ -302,6 +302,59 @@ static int test_f8_e4m3(bool verbose) {
     return num_failed;
 }
 
+// Q8_T stores a tensor's values already divided by its one scale (llama-quantize computes it), so the
+// generic test, which has no scale to give, is replaced by this one: quantize with a tensor scale,
+// round trip, the CPU and reference rows alike, clamping, and the dot product the matmul scales.
+static int test_q8_t(bool verbose) {
+    int num_failed = 0;
+    const auto * traits     = ggml_get_type_traits(GGML_TYPE_Q8_T);
+    const auto * traits_cpu = ggml_get_type_traits_cpu(GGML_TYPE_Q8_T);
+
+    const size_t n = 32 * 128;
+    std::vector<float> data(n), scaled(n), back(n);
+    generate_data(0.0, n, data.data());
+    float max_abs = 0.0f;
+    for (float x : data) { max_abs = std::max(max_abs, std::fabs(x)); }
+    const float scale = (float) ((double) max_abs / 127.0);
+    for (size_t i = 0; i < n; ++i) { scaled[i] = data[i] / scale; }
+
+    std::vector<int8_t> q(n), q_ref(n);
+    traits_cpu->from_float(scaled.data(), q.data(), n);
+    traits->from_float_ref(scaled.data(), q_ref.data(), n);
+    traits->to_float(q.data(), back.data(), n);
+    float worst = 0.0f;
+    int mismatched = 0;
+    for (size_t i = 0; i < n; ++i) {
+        mismatched += q[i] != q_ref[i] || q[i] != (int8_t) std::nearbyint(scaled[i]);
+        worst = std::max(worst, std::fabs(back[i]*scale - data[i]));
+    }
+    const bool round_failed = mismatched != 0 || worst > 0.5f*scale*(1.0f + 1e-5f);
+    num_failed += round_failed;
+
+    const float edges[] = { 200.0f, -200.0f, 127.4f, -127.6f, NAN };
+    const int8_t expected_edges[] = { 127, -127, 127, -127, 0 };
+    int8_t edge_q[5];
+    traits->from_float_ref(edges, edge_q, 5);
+    const bool clamp_failed = !std::equal(edge_q, edge_q + 5, expected_edges);
+    num_failed += clamp_failed;
+
+    std::vector<float> y(n);
+    generate_data(1.0, n, y.data());
+    double expected = 0.0;
+    for (size_t i = 0; i < n; ++i) { expected += (double) q[i] * y[i]; }
+    float actual = INFINITY;
+    traits_cpu->vec_dot(n, &actual, 0, q.data(), 0, y.data(), 0, 1);
+    const bool dot_failed = std::fabs(actual - expected) > 1e-4 * std::max(1.0, std::fabs(expected));
+    num_failed += dot_failed;
+
+    if (verbose || num_failed) {
+        printf(" q8_t round trip with a tensor scale: %s (worst %f, scale %f, %d mismatched)\n", RESULT_STR[round_failed], worst, scale, mismatched);
+        printf(" q8_t clamping to [-127, 127]:        %s\n", RESULT_STR[clamp_failed]);
+        printf(" q8_t dot product:                    %s (ref=%f got=%f)\n", RESULT_STR[dot_failed], expected, actual);
+    }
+    return num_failed;
+}
+
 static int test_vec_dot_q(bool verbose) {
     int num_failed = 0;
 
@@ -322,8 +375,8 @@ static int test_vec_dot_q(bool verbose) {
         const auto * qfns = ggml_get_type_traits(type);
         const auto * qfns_cpu = ggml_get_type_traits_cpu(type);
 
-        // deprecated - skip
-        if (qfns->blck_size == 0) {
+        // deprecated - skip; Q8_T needs its tensor scale, tested by test_q8_t
+        if (qfns->blck_size == 0 || type == GGML_TYPE_Q8_T) {
             continue;
         }
 
@@ -447,6 +500,7 @@ int main(int argc, char * argv[]) {
 
     num_failed += test_vec_dot_f32(verbose);
     num_failed += test_f8_e4m3(verbose);
+    num_failed += test_q8_t(verbose);
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
 

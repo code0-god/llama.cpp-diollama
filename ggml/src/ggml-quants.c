@@ -419,6 +419,15 @@ void quantize_row_f8_e4m3_ref(const float * GGML_RESTRICT x, ggml_fp8_e4m3_t * G
     }
 }
 
+// Q8_T: values already divided by the tensor's scale, rounded to the nearest and kept in [-127, 127]
+// (symmetric). The scale is the tensor's (llama-quantize computes it), so a row knows none.
+void quantize_row_q8_t_ref(const float * GGML_RESTRICT x, int8_t * GGML_RESTRICT y, int64_t k) {
+    for (int64_t i = 0; i < k; ++i) {
+        const float v = isfinite(x[i]) ? nearbyintf(x[i]) : 0.0f;
+        y[i] = (int8_t) (v > 127.0f ? 127 : v < -127.0f ? -127 : v);
+    }
+}
+
 void dequantize_row_q1_0(const block_q1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK1_0;
 
@@ -617,6 +626,13 @@ void dequantize_row_nvfp4(const block_nvfp4 * GGML_RESTRICT x, float * GGML_REST
 void dequantize_row_f8_e4m3(const ggml_fp8_e4m3_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     for (int64_t i = 0; i < k; ++i) {
         y[i] = ggml_f8_e4m3_to_fp32(x[i].bits);
+    }
+}
+
+// Q8_T to float before the tensor's scale, which the caller applies.
+void dequantize_row_q8_t(const int8_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    for (int64_t i = 0; i < k; ++i) {
+        y[i] = (float) x[i];
     }
 }
 
@@ -2325,6 +2341,12 @@ size_t quantize_f8_e4m3(const float * GGML_RESTRICT src, void * GGML_RESTRICT ds
     GGML_UNUSED(quant_weights);
     quantize_row_f8_e4m3_ref(src, dst, (int64_t)nrow*n_per_row);
     return nrow * ggml_row_size(GGML_TYPE_F8_E4M3, n_per_row);
+}
+
+size_t quantize_q8_t(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_q8_t_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_Q8_T, n_per_row);
 }
 
 // ====================== Ternary (de)-quantization (BitNet b1.58 and TriLMs)
@@ -5662,6 +5684,9 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                 GGML_UNUSED(data);
                 GGML_UNUSED(nb);
             } break;
+        case GGML_TYPE_Q8_T:
+            // every int8 is a value: nothing to validate
+            break;
         case GGML_TYPE_F8_E4M3:
             {
                 const ggml_fp8_e4m3_t * q = (const ggml_fp8_e4m3_t *) data;

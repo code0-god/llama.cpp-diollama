@@ -7617,6 +7617,7 @@ class GGMLQuantizationType(IntEnum):
     Q1_0    = 41
     Q2_0    = 42
     F8_E4M3 = 43
+    Q8_T    = 64  # DioLlama: per-tensor INT8, one F32 scale tensor per weight
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -7674,6 +7675,7 @@ class LlamaFileType(IntEnum):
     MOSTLY_Q1_0          = 40  # except 1d tensors
     MOSTLY_Q2_0          = 41  # except 1d tensors
     MOSTLY_F8_E4M3       = 42  # except 1d tensors
+    MOSTLY_Q8_T          = 64  # DioLlama: per-tensor INT8 matmul weights
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -7869,6 +7871,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q1_0:    (128, 2 + 16),
     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
     GGMLQuantizationType.F8_E4M3: (1, 1),
+    GGMLQuantizationType.Q8_T:    (1, 1),
 }
 
 
