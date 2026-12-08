@@ -1,0 +1,30 @@
+# Expected simulator events of dio_smoke_on, ticks omitted.
+# Columns: hart<TAB>kind<TAB>name<TAB>value, per-hart program order.
+# Hart 0 is the main thread. w1 and w2 are the two worker harts: w1 is the
+# worker that records w.v = 5, w2 the one that records w.v = -1. Which
+# physical hart each gets is not fixed; only per-hart order is checked.
+# Rows of different harts may interleave; order across harts is not checked.
+0	version	dio.version	65536
+0	roi_begin	dio.roi	0
+0	step	dio.step	0
+0	layer	dio.layer	0
+0	span_begin	a.outer	0
+0	span_begin	a.inner	0
+0	span_end	a.inner	0
+0	span_end	a.outer	0
+0	layer	dio.layer	1
+w1	span_begin	w.work	0
+w1	metric	w.v	5
+w1	span_end	w.work	0
+w2	span_begin	w.work	0
+w2	metric	w.v	-1
+w2	span_end	w.work	0
+0	mark	m.point	0
+0	step	dio.step	1
+0	roi_end	dio.roi	0
+# invalid
+# Three malformed calls on hart 0, between step 1 and roi_end. Each is
+# counted as a diagnostic (measurement invalid) and emits no row.
+# 0	mark	Bad.Name	0	(uppercase)
+# 0	mark	<70 bytes, no NUL in first 64>	0
+# 0	mark	<NULL>	0
