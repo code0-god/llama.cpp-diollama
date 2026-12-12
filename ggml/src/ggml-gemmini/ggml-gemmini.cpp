@@ -16,7 +16,8 @@ static ggml_status compute(ggml_backend_t, ggml_cgraph * graph) {
             auto * node = ggml_graph_node(graph, i);
             ggml_dio_enter(node);
             const bool span = ggml_dio_begin(node, i);
-            const bool ok = ggml_op_is_empty(node->op) || ggml::gemmini::mul_mat(node);
+            // An empty result (no output rows in this ubatch) has nothing to compute.
+            const bool ok = ggml_op_is_empty(node->op) || ggml_is_empty(node) || ggml::gemmini::mul_mat(node);
             if (span) { ggml_dio_end(node); }
             if (!ok) { return GGML_STATUS_FAILED; }
         }
