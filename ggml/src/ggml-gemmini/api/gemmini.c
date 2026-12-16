@@ -40,7 +40,7 @@ static int is_pow2(uint32_t v) {
 }
 
 static int is_input_width(uint32_t bits, uint32_t bytes) {
-    return (bits == 8 || bits == 16 || bits == 32) && bytes * 8 == bits;
+    return (bits == 8 || bits == 16 || bits == 32) && bytes == bits / 8;
 }
 
 gemmini_status_t gemmini_hw_config_check(const gemmini_hw_config_t *cfg) {
