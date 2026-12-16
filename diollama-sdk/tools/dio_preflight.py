@@ -17,7 +17,8 @@ import dio_npu_config as npu_config
 SUPPORTED_SDK_MAJOR = 1
 BUILD_MAGIC = b"DIOLLAMA"
 BUILD_RECORD = struct.Struct("<8sII")
-NPU_RECORD = struct.Struct("<8s" + "I" * (len(npu_config.RECORD_FIELDS) + 2))
+NPU_RECORD_V1_0 = struct.Struct("<8s14I8x")
+NPU_RECORD = struct.Struct("<8s" + "I" * len(npu_config.RECORD_FIELDS) + "12x")
 
 
 class PreflightError(Exception):
@@ -47,8 +48,7 @@ def _section_data(elf_path, name):
     return b"".join(found) if found else None
 
 
-def _records(elf_path, name, record):
-    data = _section_data(elf_path, name)
+def _records(data, name, record):
     if data is None:
         return None
     if not data or len(data) % record.size:
@@ -61,7 +61,7 @@ def _records(elf_path, name, record):
 
 def read_build_info(elf_path):
     """{'sdk_version', 'instrumentation'} from section .diollama, or None for a non-SDK binary."""
-    rec = _records(elf_path, ".diollama", BUILD_RECORD)
+    rec = _records(_section_data(elf_path, ".diollama"), ".diollama", BUILD_RECORD)
     if rec is None:
         return None
     if rec[0] != BUILD_MAGIC:
@@ -73,12 +73,17 @@ def read_build_info(elf_path):
 
 def read_npu_profile(elf_path):
     """Dict of npu_config.RECORD_FIELDS from section .diollama.npu, or None."""
-    rec = _records(elf_path, ".diollama.npu", NPU_RECORD)
+    data = _section_data(elf_path, ".diollama.npu")
+    # Ten legacy records and nine current records have the same byte count.
+    legacy = data and len(data) >= 12 and struct.unpack_from("<I", data, 8)[0] == 0x00010000
+    rec = _records(data, ".diollama.npu", NPU_RECORD_V1_0 if legacy else NPU_RECORD)
     if rec is None:
         return None
     if rec[0] != npu_config.NPU_MAGIC:
         raise PreflightError(".diollama.npu magic", npu_config.NPU_MAGIC, rec[0])
-    return dict(zip(npu_config.RECORD_FIELDS, rec[1:]))
+    profile = dict(zip(npu_config.RECORD_FIELDS, rec[1:]))
+    profile.setdefault("precision", npu_config.PRECISION_CODES["int8"])
+    return profile
 
 
 def check(elf_path, instrumentation, npu):

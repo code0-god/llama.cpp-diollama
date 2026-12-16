@@ -12,7 +12,7 @@ import argparse
 import json
 import sys
 
-PROTOCOL_VERSION = 0x00010000
+PROTOCOL_VERSION = 0x00010001
 ISA_GEMMINI_AISA_V1 = 1
 NPU_MAGIC = b"DIONPU\0\0"
 
@@ -20,10 +20,11 @@ NPU_MAGIC = b"DIONPU\0\0"
 RECORD_FIELDS = (
     "protocol_version", "isa_revision", "input_bits", "array_output_bits", "accumulator_bits", "dim",
     "spad_banks", "spad_bank_rows", "acc_banks", "acc_rows", "dma_max_bytes", "dma_bus_bits", "dataflow",
-    "wired_hart",
+    "wired_hart", "precision",
 )
 CONFIG_FIELDS = RECORD_FIELDS[1:]
 DATAFLOW_CODES = {"both": 0, "ws": 1, "os": 2}
+PRECISION_CODES = {"int8": 0, "fp32": 1, "fp16": 2, "bf16": 3}
 BRIDGE_TYPES = ("NpuBridge", "GemminiRocc")
 
 
@@ -36,6 +37,15 @@ def validate_gemmini(cfg):
     if cfg["isa_revision"] != ISA_GEMMINI_AISA_V1:
         raise ValueError("Missing or unknown ISA revision / GemminiDevice needs a Gemmini configuration")
     ib, ob, ab = cfg["input_bits"], cfg["array_output_bits"], cfg["accumulator_bits"]
+    precision = cfg["precision"]
+    if precision not in PRECISION_CODES.values():
+        raise ValueError(f"Invalid precision {precision!r}")
+    if precision != PRECISION_CODES["int8"]:
+        width = 32 if precision == PRECISION_CODES["fp32"] else 16
+        if (ib, ob, ab) != (width, width, 32):
+            raise ValueError("Floating-point precision fixes the element widths")
+        if width == 16 and cfg["dataflow"] != DATAFLOW_CODES["ws"]:
+            raise ValueError("FP16 and BF16 need the WS dataflow")
     if not (0 < ib <= 32 and 0 < ob <= 64 and 0 < ab <= 64 and ab % 8 == 0 and ob <= ab):
         raise ValueError("Invalid integer precision geometry")
     dim = cfg["dim"]
@@ -106,6 +116,7 @@ def config_from_gem5(path):
     with open(path, encoding="utf-8") as fh:
         section = find_gemmini_section(json.load(fh))
     cfg = {"isa_revision": section.get("isa_revision", ISA_GEMMINI_AISA_V1), "wired_hart": section.get("host_context", 0)}
+    cfg["precision"] = section.get("precision", "int8")
     for name in CONFIG_FIELDS:
         if name not in cfg:
             if name not in section:
@@ -116,14 +127,17 @@ def config_from_gem5(path):
 
 def build_config(config_path=None, overrides=None):
     """Return a validated int-valued config dict (CONFIG_FIELDS)."""
-    raw = config_from_gem5(config_path) if config_path else {}
+    raw = config_from_gem5(config_path) if config_path else {"precision": "int8"}
     raw.update(overrides or {})
     missing = [name for name in CONFIG_FIELDS if name not in raw]
     if missing:
         raise ValueError("missing fields: " + ", ".join(missing))
     cfg = {}
     for name in CONFIG_FIELDS:
-        cfg[name] = _dataflow(raw[name]) if name == "dataflow" else int(raw[name])
+        value = raw[name]
+        if name == "precision":
+            value = PRECISION_CODES.get(str(value).lower(), str(value))
+        cfg[name] = _dataflow(value) if name == "dataflow" else int(value)
     validate_gemmini(cfg)
     return cfg
 
@@ -146,6 +160,8 @@ def render_header(cfg):
         "#define DIO_NPU_DATAFLOW_WS 1",
         "#define DIO_NPU_DATAFLOW_OS 2",
     ]
+    for name, code in PRECISION_CODES.items():
+        lines.append(f"#define DIO_NPU_PRECISION_{name.upper()} {code}")
     for name, value in layout.items():
         lines.append(f"#define DIO_NPU_{name.upper()} {value}")
     fields = ", ".join(f"DIO_NPU_{n.upper()}" for n in RECORD_FIELDS[1:])
@@ -154,12 +170,12 @@ def render_header(cfg):
         "#if defined(__riscv)",
         "struct dio_npu_record {",
         "    char magic[8];",
-        f"    uint32_t f[{len(RECORD_FIELDS) + 2}]; /* RECORD_FIELDS order, then pad = 0 (72 bytes) */",
+        f"    uint32_t f[{len(RECORD_FIELDS) + 3}]; /* RECORD_FIELDS order, then zero padding (80 bytes) */",
         "};",
         "static const struct dio_npu_record __attribute__((used, section(\".diollama.npu\"), aligned(8)))",
         "dio_npu_record_ = {",
         "    {'D', 'I', 'O', 'N', 'P', 'U', 0, 0},",
-        f"    {{DIO_NPU_PROTOCOL_VERSION, {fields}, 0, 0}},",
+        f"    {{DIO_NPU_PROTOCOL_VERSION, {fields}, 0, 0, 0}},",
         "};",
         "#endif",
         "",
@@ -170,7 +186,7 @@ def render_header(cfg):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     ap.add_argument("--config", help="gem5 config.json")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="explicit field (overrides)")
     ap.add_argument("-o", "--output", default="diollama_npu_config.h")

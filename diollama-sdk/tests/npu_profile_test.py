@@ -20,8 +20,8 @@ def build_record(sdk=0x00010000, instr=1):
     return struct.pack("<8sII", b"DIOLLAMA", sdk, instr)
 
 
-def npu_record(cfg, protocol=0x00010000):
-    vals = [protocol] + [cfg[n] for n in cfgmod.CONFIG_FIELDS] + [0, 0]
+def npu_record(cfg, protocol=0x00010001):
+    vals = [protocol] + [cfg[n] for n in cfgmod.CONFIG_FIELDS] + [0, 0, 0]
     return struct.pack("<8s" + "I" * len(vals), cfgmod.NPU_MAGIC, *vals)
 
 
@@ -89,6 +89,7 @@ class DerivedConstants(unittest.TestCase):
         self.assertIn("#define DIO_NPU_WIRED_HART 2", text)
         self.assertIn("#define DIO_NPU_LOCAL_GARBAGE_BIT 14", text)
         self.assertIn("#define DIO_NPU_DATAFLOW 1", text)
+        self.assertIn("#define DIO_NPU_PRECISION 0\n", text)
 
     def test_validation_rejects(self):
         base = {k: v for k, v in GEMMINI.items() if k != "type"}
@@ -101,6 +102,40 @@ class DerivedConstants(unittest.TestCase):
 
 
 class Preflight(ElfCase):
+    def test_float_headers(self) -> None:
+        for code, name, width, flow in ((1, "fp32", 32, "both"), (2, "fp16", 16, "ws"), (3, "bf16", 16, "ws")):
+            cfg = self.cfg(precision=name, input_bits=width, array_output_bits=width, dataflow=flow, dim=16)
+            header = cfgmod.render_header(cfg)
+            self.assertIn(f"#define DIO_NPU_PRECISION {code}\n", header)
+            self.assertIn(f"#define DIO_NPU_PRECISION_{name.upper()} {code}\n", header)
+            self.assertIn("#define DIO_NPU_PRECISION_INT8 0\n", header)
+            self.assertIn("#define DIO_NPU_PROTOCOL_VERSION UINT32_C(0x00010001)", header)
+
+    def test_float_widths_and_dataflow(self) -> None:
+        for name in ("fp32", "fp16", "bf16"):
+            with self.assertRaisesRegex(ValueError, "Floating-point precision fixes the element widths"):
+                self.cfg(precision=name)
+        for name in ("fp16", "bf16"):
+            for flow in ("both", "os"):
+                with self.assertRaisesRegex(ValueError, "FP16 and BF16 need the WS dataflow"):
+                    self.cfg(precision=name, input_bits=16, array_output_bits=16, dataflow=flow)
+
+    def test_v1_0_profile_defaults_to_int8(self) -> None:
+        record = struct.pack("<8s16I", b"DIONPU\0\0", 0x10000, 1, 8, 20, 32, 32, 4, 4096, 2, 1024, 64, 128, 1, 2, 0, 0)
+        path = self.elf({".diollama.npu": record * 10})
+        profile = pf.read_npu_profile(path)
+        if profile is None:
+            self.fail("missing v1.0 NPU profile")
+        self.assertEqual(profile["precision"], 0)
+        pf.check(path, False, self.cfg(wired_hart=2))
+
+    def test_same_width_precision_mismatch(self) -> None:
+        cfg = self.cfg(precision="fp16", input_bits=16, array_output_bits=16)
+        path = self.elf({".diollama.npu": npu_record(cfg) * 9})
+        with self.assertRaises(pf.PreflightError) as ctx:
+            pf.check(path, False, {**cfg, "precision": 3})
+        self.assertEqual((ctx.exception.field, ctx.exception.expected, ctx.exception.actual), ("precision", 2, 3))
+
     def test_absent_and_legacy(self):
         path = self.elf({".text": b"\0" * 4})
         self.assertIsNone(pf.read_build_info(path))
@@ -133,6 +168,8 @@ class Preflight(ElfCase):
         cfg = ElfCase.cfg(self)
         path = self.elf({".diollama.npu": npu_record(cfg) * 2})
         profile = pf.read_npu_profile(path)
+        if profile is None:
+            self.fail("missing NPU profile")
         self.assertEqual({k: profile[k] for k in cfgmod.CONFIG_FIELDS}, cfg)
         pf.check(path, False, cfg)
         with self.assertRaises(pf.PreflightError) as ctx:
