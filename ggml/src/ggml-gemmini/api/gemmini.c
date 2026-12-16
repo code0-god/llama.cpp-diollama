@@ -39,12 +39,19 @@ static int is_pow2(uint32_t v) {
     return v != 0 && (v & (v - 1)) == 0;
 }
 
+#if NPU_PRECISION_CODE != 0
 static int is_input_width(uint32_t bits, uint32_t bytes) {
     return (bits == 8 || bits == 16 || bits == 32) && bytes == bits / 8;
 }
+#endif
 
 gemmini_status_t gemmini_hw_config_check(const gemmini_hw_config_t *cfg) {
+    // INT8 builds keep the 8-bit-only check: same code, so the simulated INT8 program timing does not move.
+#if NPU_PRECISION_CODE == 0
+    if (!cfg || !is_pow2(cfg->dim) || cfg->input_bits != 8 || cfg->input_bytes != 1 || cfg->acc_bytes != 4 ||
+#else
     if (!cfg || !is_pow2(cfg->dim) || !is_input_width(cfg->input_bits, cfg->input_bytes) || cfg->acc_bytes != 4 ||
+#endif
         cfg->spad_banks == 0 || cfg->spad_bank_rows == 0 || cfg->acc_banks == 0 || cfg->acc_rows == 0 ||
         cfg->acc_rows % cfg->acc_banks != 0 || cfg->dma_max_bytes == 0) {
         return GEMMINI_ERR_INVALID_ARGUMENT;
