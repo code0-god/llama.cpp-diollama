@@ -230,6 +230,15 @@ bool mul_mat(ggml_tensor * op) {
     const bool direct = op->nb[1] == J*sizeof(float);
     std::vector<Input> a(I*K), b(packed || convert ? K*J : 0);
     std::vector<float> c(direct ? 0 : I*J);
+    if (direct) {
+        // DMA cannot fault in pages. The NPU overwrites the entire contiguous output.
+        constexpr size_t page_size = 4096;
+        auto * out = static_cast<volatile unsigned char *>(op->data);
+        const size_t bytes = ggml_nbytes(op);
+        for (size_t offset = 0; offset < bytes; offset += page_size - uintptr_t(out + offset) % page_size) {
+            out[offset] = 0;
+        }
+    }
     const size_t r2 = x.ne[2]/w.ne[2], r3 = x.ne[3]/w.ne[3];
     buffers.end();
     if (!packed && convert) { convert_weights(w, b.data()); }
