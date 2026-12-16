@@ -228,7 +228,11 @@ bool mul_mat(ggml_tensor * op) {
     StageSpan buffers("npu.alloc");
     const bool convert = w.type != input_type;
     const bool direct = op->nb[1] == J*sizeof(float);
-    std::vector<Input> a(I*K), b(packed || convert ? K*J : 0);
+    // LOOP_WS loads whole DIM-row blocks of B: packed B has K rows, transposed B has J rows.
+    const size_t b_rows = packed ? K : J;
+    const size_t b_rows_padded = (b_rows + cfg.dim - 1) / cfg.dim * cfg.dim;
+    const bool stage_b = packed || convert || b_rows != b_rows_padded;
+    std::vector<Input> a(I*K), b(stage_b ? b_rows_padded*(packed ? J : K) : 0);
     std::vector<float> c(direct ? 0 : I*J);
     if (direct) {
         // DMA cannot fault in pages. The NPU overwrites the entire contiguous output.
@@ -241,11 +245,16 @@ bool mul_mat(ggml_tensor * op) {
     }
     const size_t r2 = x.ne[2]/w.ne[2], r3 = x.ne[3]/w.ne[3];
     buffers.end();
-    if (!packed && convert) { convert_weights(w, b.data()); }
+    if (!packed && convert) {
+        convert_weights(w, b.data());
+    } else if (!packed && stage_b) {
+        StageSpan weights("npu.pack");
+        std::memcpy(b.data(), w.data, J*K*sizeof(Input));
+    }
 
     tiling::Matmul mm;
     mm.dim_i = I; mm.dim_j = J; mm.dim_k = K;
-    mm.a = uintptr_t(a.data()); mm.b = uintptr_t(packed || convert ? b.data() : w.data);
+    mm.a = uintptr_t(a.data()); mm.b = uintptr_t(stage_b ? b.data() : w.data);
     mm.stride_a = K; mm.stride_b = packed ? J : K; mm.stride_c = J;
     mm.b_transpose = !packed;
     mm.full_c = true;
