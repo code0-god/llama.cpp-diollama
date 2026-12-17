@@ -115,6 +115,10 @@ bool attention_node(const ggml_tensor * op) {
 }
 
 bool supports(const ggml_tensor * op) {
+#ifdef GGML_GEMMINI_CPU_MATMUL
+    (void) op;
+    return false;
+#else
     if (op->op != GGML_OP_MUL_MAT || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) { return false; }
     const auto & w = *op->src[0];
     const auto & x = *op->src[1];
@@ -130,6 +134,7 @@ bool supports(const ggml_tensor * op) {
     if (w.type != GGML_TYPE_F32 && w.type != GGML_TYPE_F16 && w.type != GGML_TYPE_BF16) { return false; }
     return attention_node(op) || (ggml_is_matrix(&w) && ggml_is_contiguous(&w) &&
                                   ggml_is_matrix(&x) && ggml_is_contiguous(&x));
+#endif
 #endif
 }
 

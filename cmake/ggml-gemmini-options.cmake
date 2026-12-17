@@ -1,4 +1,13 @@
 # Cache help strings are Studio labels; groups and advanced flags control display.
+option(GGML_GEMMINI_OFFLOAD_MATMUL "Offload matmul to NPU" ON)
+set(GGML_GEMMINI_NUMBER INT CACHE STRING "NPU number format")
+set_property(CACHE GGML_GEMMINI_NUMBER PROPERTY STRINGS INT FP BF)
+set(GGML_GEMMINI_BITS 8 CACHE STRING "NPU bit width")
+set_property(CACHE GGML_GEMMINI_BITS PROPERTY STRINGS 8 16 32)
+set(DIOLLAMA_GROUP_GGML_GEMMINI_OFFLOAD_MATMUL "NPU")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_NUMBER "NPU")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_BITS "NPU")
+
 option(GGML_GEMMINI_OFFLOAD_ATTENTION "Offload attention to NPU" OFF)
 option(GGML_GEMMINI_ENABLE_OPENMP "OpenMP for host kernels" ON)
 option(GGML_GEMMINI_DIO_STRUCTURE "SDK structure names" ON)
