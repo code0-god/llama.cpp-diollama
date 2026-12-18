@@ -68,38 +68,6 @@ Input element(const ggml_tensor & t, size_t k, size_t row, size_t i2, size_t i3)
     return from_float(*reinterpret_cast<const float *>(p));
 }
 
-// Only mismatched, contiguous weights need conversion. Use one row of scratch for F16 <-> BF16.
-void convert_weights(const ggml_tensor & w, Input * dst) {
-    DIO_SPAN("quant.weights");
-    const int64_t n = ggml_nelements(&w);
-#if defined(NPU_PRECISION_FP32)
-    if (w.type == GGML_TYPE_F16) {
-        ggml_fp16_to_fp32_row(static_cast<const ggml_fp16_t *>(w.data), dst, n);
-    } else {
-        ggml_bf16_to_fp32_row(static_cast<const ggml_bf16_t *>(w.data), dst, n);
-    }
-#else
-#if defined(NPU_PRECISION_FP16)
-    const auto narrow = ggml_fp32_to_fp16_row;
-    const auto widen = ggml_bf16_to_fp32_row;
-    using Source = ggml_bf16_t;
-#else
-    const auto narrow = ggml_fp32_to_bf16_row;
-    const auto widen = ggml_fp16_to_fp32_row;
-    using Source = ggml_fp16_t;
-#endif
-    if (w.type == GGML_TYPE_F32) {
-        narrow(static_cast<const float *>(w.data), dst, n);
-        return;
-    }
-    const int64_t k = w.ne[0];
-    std::vector<float> row(k);
-    for (int64_t j = 0; j < w.ne[1]; ++j) {
-        widen(static_cast<const Source *>(w.data) + j*k, row.data(), k);
-        narrow(row.data(), dst + j*k, k);
-    }
-#endif
-}
 #endif
 
 } // namespace
@@ -119,6 +87,9 @@ bool supports(const ggml_tensor * op) {
     (void) op;
     return false;
 #else
+#ifdef GGML_GEMMINI_FP_WEIGHTS
+    if (op->op == GGML_OP_NONE) { return is_weight(op); }
+#endif
     if (op->op != GGML_OP_MUL_MAT || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) { return false; }
     const auto & w = *op->src[0];
     const auto & x = *op->src[1];
@@ -130,10 +101,19 @@ bool supports(const ggml_tensor * op) {
     return w.type == GGML_TYPE_Q8_T && ggml_is_matrix(&w) && ggml_is_contiguous(&w) &&
            scale && scale->type == GGML_TYPE_F32 && ggml_is_scalar(scale);
 #else
-    if (x.type != GGML_TYPE_F32 || op->src[2] || op->src[3]) { return false; }
-    if (w.type != GGML_TYPE_F32 && w.type != GGML_TYPE_F16 && w.type != GGML_TYPE_BF16) { return false; }
-    return attention_node(op) || (ggml_is_matrix(&w) && ggml_is_contiguous(&w) &&
-                                  ggml_is_matrix(&x) && ggml_is_contiguous(&x));
+    if (x.type != GGML_TYPE_F32) { return false; }
+    if (attention_node(op)) {
+        return !op->src[2] && !op->src[3] &&
+               (w.type == GGML_TYPE_F32 || w.type == GGML_TYPE_F16 || w.type == GGML_TYPE_BF16);
+    }
+    if (!ggml_is_matrix(&w) || !ggml_is_contiguous(&w) ||
+        !ggml_is_matrix(&x) || !ggml_is_contiguous(&x)) { return false; }
+    if (is_weight(&w)) {
+        // Leave aligned native weights in the original host buffer.
+        return (w.type != input_type || w.ne[1] % NPU_D || op->src[2]) &&
+               (w.type == GGML_TYPE_F32 || ggml_get_type_traits(w.type)->to_float);
+    }
+    return w.type == input_type && !op->src[2] && !op->src[3];
 #endif
 #endif
 }
@@ -231,12 +211,15 @@ bool mul_mat(ggml_tensor * op) {
     }
 #else
     StageSpan buffers("npu.alloc");
-    const bool convert = w.type != input_type;
     const bool direct = op->nb[1] == J*sizeof(float);
     // LOOP_WS loads whole DIM-row blocks of B: packed B has K rows, transposed B has J rows.
     const size_t b_rows = packed ? K : J;
     const size_t b_rows_padded = (b_rows + cfg.dim - 1) / cfg.dim * cfg.dim;
-    const bool stage_b = packed || convert || b_rows != b_rows_padded;
+#ifdef GGML_GEMMINI_FP_WEIGHTS
+    const bool stage_b = packed || (b_rows != b_rows_padded && !is_weight(&w));
+#else
+    const bool stage_b = packed;
+#endif
     std::vector<Input> a(I*K), b(stage_b ? b_rows_padded*(packed ? J : K) : 0);
     std::vector<float> c(direct ? 0 : I*J);
     if (direct) {
@@ -250,9 +233,7 @@ bool mul_mat(ggml_tensor * op) {
     }
     const size_t r2 = x.ne[2]/w.ne[2], r3 = x.ne[3]/w.ne[3];
     buffers.end();
-    if (!packed && convert) {
-        convert_weights(w, b.data());
-    } else if (!packed && stage_b) {
+    if (!packed && stage_b) {
         StageSpan weights("npu.pack");
         std::memcpy(b.data(), w.data, J*K*sizeof(Input));
     }
@@ -270,7 +251,7 @@ bool mul_mat(ggml_tensor * op) {
         for (size_t h2 = 0; h2 < size_t(x.ne[2]); ++h2) {
             const size_t head = (h3/r3)*w.ne[2] + h2/r2;
             if (packed && last != head) {
-                StageSpan weights(convert ? "quant.weights" : "npu.pack");
+                StageSpan weights(w.type != input_type ? "quant.activation" : "npu.pack");
                 for (size_t k = 0; k < K; ++k) {
                     for (size_t j = 0; j < J; ++j) { b[k*J+j] = element(w,k,j,h2/r2,h3/r3); }
                 }

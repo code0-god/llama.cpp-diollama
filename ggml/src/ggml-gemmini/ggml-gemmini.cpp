@@ -36,8 +36,6 @@ ggml_backend_t ggml_backend_gemmini_init(void) {
     return new ggml_backend{&guid, iface, ggml_backend_reg_dev_get(ggml_backend_gemmini_reg(), 0), nullptr};
 }
 
-// device interface
-
 static const char * ggml_backend_gemmini_device_get_name(ggml_backend_dev_t dev) {
     return "GEMMINI";
 
@@ -105,8 +103,10 @@ static ggml_backend_buffer_t ggml_backend_gemmini_device_buffer_from_host_ptr(
 
 static bool ggml_backend_gemmini_device_supports_buft(ggml_backend_dev_t         dev,
                                                       ggml_backend_buffer_type_t buft) {
+#ifdef GGML_GEMMINI_FP_WEIGHTS
+    if (buft == ggml::gemmini::weight_type(dev)) { return true; }
+#endif
     return ggml_backend_buft_is_host(buft);
-
     GGML_UNUSED(dev);
 }
 
@@ -162,7 +162,18 @@ static const struct ggml_backend_reg_i ggml_backend_gemmini_reg_i = {
     /* .get_name         = */ ggml_backend_gemmini_reg_get_name,
     /* .get_device_count = */ ggml_backend_gemmini_reg_get_device_count,
     /* .get_device       = */ ggml_backend_gemmini_reg_get_device,
+#ifdef GGML_GEMMINI_FP_WEIGHTS
+    /* .get_proc_address = */ [](ggml_backend_reg_t, const char * name) -> void * {
+        if (strcmp(name, "ggml_backend_dev_get_extra_bufts") != 0) { return nullptr; }
+        ggml_backend_dev_get_extra_bufts_t get = [](ggml_backend_dev_t dev) {
+            static ggml_backend_buffer_type_t types[] = {ggml::gemmini::weight_type(dev), nullptr};
+            return types;
+        };
+        return reinterpret_cast<void *>(get);
+    },
+#else
     /* .get_proc_address = */ nullptr,
+#endif
 };
 
 ggml_backend_reg_t ggml_backend_gemmini_reg(void) {
